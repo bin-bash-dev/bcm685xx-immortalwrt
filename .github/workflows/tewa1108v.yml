@@ -95,6 +95,14 @@ jobs:
           python3 scripts/tewa1108v/test_rx_balance.py > "$RUNNER_TEMP/tewa-rx.c"
           cc -std=c11 -Wall -Werror "$RUNNER_TEMP/tewa-rx.c" -o "$RUNNER_TEMP/tewa-rx"
           "$RUNNER_TEMP/tewa-rx"
+          # Patch the pinned BCM feed only after the Build-19 helper has run.
+          monitor="$PWD/scripts/tewa1108v/tx-monitor.patch"
+          git -C feeds/bcm685xx apply -p3 --check --whitespace=error "$monitor"
+          git -C feeds/bcm685xx apply -p3 --whitespace=error "$monitor"
+          python3 ../builder/test_pon_diag.py feeds/bcm685xx/bcm6856-pon/kmod
+          python3 scripts/tewa1108v/test_tx_monitor.py > "$RUNNER_TEMP/tewa-guard.c"
+          cc -std=c11 -Wall -Werror "$RUNNER_TEMP/tewa-guard.c" -o "$RUNNER_TEMP/tewa-guard"
+          "$RUNNER_TEMP/tewa-guard"
           cp configs/bcm685xx.config .config
           printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> .config
           make defconfig
@@ -129,9 +137,16 @@ jobs:
       - name: Verify images, manifests and size limits
         run: |
           set -euo pipefail
+          shopt -s nullglob
+          modules=(openwrt/build_dir/target-*/root-*/lib/modules/*/bcm6856_pon.ko)
+          test "${#modules[@]}" -gt 0
+          for mod in "${modules[@]}"; do
+            grep -aFq first_tx_source= "$mod"
+            cmp -s "${modules[0]}" "$mod"
+          done
+          sha256sum "${modules[0]}"
           mkdir dist
           cd openwrt/bin/targets/bcmbca/generic
-          shopt -s nullglob
           ram=(*tianyi_tewa_1108v-initramfs-recovery.itb)
           sys=(*tianyi_tewa_1108v-squashfs-sysupgrade.itb)
           manifest=(*tianyi_tewa_1108v.manifest)
