@@ -69,6 +69,11 @@ jobs:
           git apply --check --whitespace=error scripts/tewa1108v/ep10g-viq7.patch
           git apply --whitespace=error scripts/tewa1108v/ep10g-viq7.patch
           python3 scripts/tewa1108v/check_rx.py "$RUNNER_TEMP/xrdp-before.c"
+          git apply --check --whitespace=error scripts/tewa1108v/ep10g-viq6-lan.patch
+          git apply --whitespace=error scripts/tewa1108v/ep10g-viq6-lan.patch
+          python3 scripts/tewa1108v/test_rx_balance.py > "$RUNNER_TEMP/tewa-rx.c"
+          cc -std=c11 -Wall -Werror "$RUNNER_TEMP/tewa-rx.c" -o "$RUNNER_TEMP/tewa-rx"
+          "$RUNNER_TEMP/tewa-rx"
           cp configs/bcm685xx.config .config
           printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> .config
           make defconfig

@@ -1,0 +1,103 @@
+--- a/target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_xrdp_main.c
++++ b/target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_xrdp_main.c
+@@ -2834,8 +2834,27 @@
+ 	spin_unlock_irqrestore(&port->mib_lock, flags);
+ }
+ 
++/* EPON MPCP/OAM matches the BBH pattern, but the Build-19 Runner
++ * completes WAN frames on the RX flow's port (VIQ6). Keep the pattern
++ * offset, clearing only PATTERN_EN so dispatch and completion agree.
++ */
++static u32 tewa_wan_exclqcfg(bool is_epon, bool tewa_ep10g)
++{
++	if (!is_epon)
++		return 0x00300003U;
++	return tewa_ep10g ? 0x00000100U : 0x00010100U;
++}
++
++static bool tewa_guard_layout(enum bcm6856_xrdp_pon_mode mode, u32 viq, bool tewa)
++{
++	if (mode == BCM6856_XRDP_PON_XGPON)
++		return viq == 0x0d06U;
++	return tewa && mode == BCM6856_XRDP_PON_EPON10G && viq == 0x0706U;
++}
++
+ static void tewa_pon_pool_guard(struct bcm6856_xrdp_priv *priv)
+ {
++	const bool tewa = of_machine_is_compatible("tianyi,tewa-1108v");
+ 	void __iomem *disp = bcm6856_dsptchr_regs(priv);
+ 	void __iomem *rxw = bcm6856_bbh_rx_wan_regs(priv);
+ 	u32 avail, limit, size;
+@@ -2843,8 +2862,9 @@
+ 
+ 	spin_lock_bh(&priv->hw_lock);
+ 	spin_lock(&priv->tx_lock);
+-	if (!priv->pon_configured || priv->pon_mode != BCM6856_XRDP_PON_XGPON ||
+-	    priv->pon_tx_en || readl(rxw + BCM6856_BBH_RX_DISPVIQ) != 0x0d06U ||
++	if (!priv->pon_configured || priv->pon_tx_en ||
++	    !tewa_guard_layout(priv->pon_mode,
++			       readl(rxw + BCM6856_BBH_RX_DISPVIQ), tewa) ||
+ 	    !(readl(rxw + BCM6856_BBH_RX_ENABLE) & 3U))
+ 		goto out;
+ 
+@@ -4555,7 +4575,7 @@
+ 	 * before data_path_init_fiber enables PLOAM_EN (BIT0),
+ 	 * USER_PRIORITY3_EN (BIT1) and DISABLE_NORMAL_CHECK (BIT21).
+ 	 */
+-	writel_relaxed(is_epon ? 0x00010100U : 0x00300003U,
++	writel_relaxed(tewa_wan_exclqcfg(is_epon, tewa_ep10g),
+ 		       rxw + BCM6856_BBH_RX_EXCLQCFG);
+ 	writel_relaxed(0U, rxw + BCM6856_BBH_RX_SDMAADDR);
+ 	/* Stock _data_path_init ch6 SDMA entry {0x00,0x20,0x16} -> SDMACFG=0x2020 */
+@@ -4746,7 +4766,7 @@
+ 	spin_unlock_bh(&priv->hw_lock);
+ 
+ 	if (tewa_ep10g)
+-		dev_info(priv->dev, "TEWA EPON10G RX v1: ordered VIQ6/7, split credits\n");
++		dev_info(priv->dev, "TEWA EPON10G RX v2: VIQ6 ingress and completion, pool guard\n");
+ 	if (ordered_rx) {
+ 		static const char * const phase[] = {
+ 			"pre-reset", "post-reset", "post-limits", "rx-on", "viq-on"
+--- a/target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_debug.c
++++ b/target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_debug.c
+@@ -8,6 +8,7 @@
+ #include <linux/debugfs.h>
+ #include <linux/io.h>
+ #include <linux/kobject.h>
++#include <linux/of.h>
+ #include <linux/phy.h>
+ #include <linux/seq_file.h>
+ #include <linux/sysfs.h>
+@@ -679,14 +680,31 @@
+ 				     struct kobj_attribute *attr,
+ 				     const char *buf, size_t count)
+ {
++	struct bcm6856_xrdp_priv *priv = bcm6856_sysfs_priv;
++	bool unchanged;
+ 	u32 val;
+ 	int ret;
+ 
+-	if (!bcm6856_sysfs_priv)
++	if (!priv)
+ 		return -ENODEV;
+ 	ret = kstrtou32(buf, 0, &val);
+ 	if (ret)
+ 		return ret;
++
++	/* Reapplying UCI must not halt a running Core 0 and reset LAN rings.
++	 * Preserve handoff, real mode changes and explicit debugfs reloads.
++	 */
++	if (of_machine_is_compatible("tianyi,tewa-1108v")) {
++		spin_lock_bh(&priv->hw_lock);
++		unchanged = priv->fw_loaded && !priv->attached_running &&
++			    !READ_ONCE(priv->stopping) &&
++			    priv->rnr_offload_enabled == !!val &&
++			    (readl(priv->xrdp + BCM6856_XRDP_RNR_REGS +
++				   BCM6856_RNR_CFG_GLOBAL_CTRL) & BIT(0));
++		spin_unlock_bh(&priv->hw_lock);
++		if (unchanged)
++			return count;
++	}
+ 	ret = bcm6856_xrdp_set_fastpath(val != 0);
+ 	if (ret)
+ 		return ret;
