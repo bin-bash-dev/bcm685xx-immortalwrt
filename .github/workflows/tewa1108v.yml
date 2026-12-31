@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: tewa1108v-${{ github.ref }}
+  group: tewa1108v-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
