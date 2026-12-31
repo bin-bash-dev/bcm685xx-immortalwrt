@@ -17,12 +17,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     env:
-      BUILD19_BASE: a1bc29f858cd192b5a7485cbc9b2d3dca3bfb7f6
-      BCM_FEED: b1a08ee45cf0dc0054afbbd7b7d24b60104fa788
-      # Fixed-generation key for staging_dir/build_dir on ephemeral GitHub VMs.
-      # Exact key only for staging_dir/build_dir: first run cold-builds cleanly
-      # and saves; subsequent runs restore that exact snapshot and skip tools.
-      CACHE_GEN: v10-upstream-1
+      # Latest crysister upstream including 02a637 hardening (fixes BCM68560 external
+      # abort at 0x80170000 during mode switch / mac_status) and 954e50a LuCI EPON UI.
+      BUILD19_BASE: 4ff17417f298300c48cbbeec7ecbf576cec16f54
+      BCM_FEED: 954e50a4cac85d7bdb25fb094e5a75a2ec9a4713
+      CACHE_GEN: v11-upstream-1
       CCACHE_MAXSIZE: 2G
       CCACHE_COMPILERCHECK: content
     steps:
@@ -74,7 +73,7 @@ jobs:
         working-directory: openwrt
         run: |
           set -euo pipefail
-          for p in stock-pon-align.patch tdma-apply.patch; do
+          for p in tdma-apply.patch; do
             git -C feeds/bcm685xx apply -p3 --check --whitespace=error "$PWD/scripts/tewa1108v/$p"
             git -C feeds/bcm685xx apply -p3 --whitespace=error "$PWD/scripts/tewa1108v/$p"
           done
@@ -83,7 +82,6 @@ jobs:
 
           ! grep -q 'tewa_pon_pool_guard' feeds/bcm685xx/bcm6856-pon/kmod/*.[ch]
           ! grep -q 'keep_synced_auto' feeds/bcm685xx/bcm6856-pon/files/usr/share/ucode/bcm6856/pon.uc
-          ! grep -q 'bcm6856_pon_take_tx_fault_locked' feeds/bcm685xx/bcm6856-pon/kmod/*.[ch]
 
           cp configs/bcm685xx.config .config
           printf '\nCONFIG_PACKAGE_ppp=y\nCONFIG_PACKAGE_ppp-mod-pppoe=y\nCONFIG_PACKAGE_luci-proto-ppp=y\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n# CONFIG_AUTOREBUILD is not set\n' >> .config
@@ -113,7 +111,7 @@ jobs:
           restore-keys: |
             tewa-cc-${{ runner.arch }}-
 
-      - name: Restore staging_dir and build_dir (exact generation key)
+      - name: Restore staging_dir and build_dir
         id: restore-sb
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
@@ -121,12 +119,15 @@ jobs:
             openwrt/staging_dir
             openwrt/build_dir
           key: tewa-sb-${{ runner.os }}-${{ env.BUILD19_BASE }}-${{ env.BCM_FEED }}-${{ env.CACHE_GEN }}
+          restore-keys: |
+            tewa-sb-${{ runner.os }}-${{ env.BUILD19_BASE }}-${{ env.BCM_FEED }}-
+            tewa-sb-${{ runner.os }}-a1bc29f858cd192b5a7485cbc9b2d3dca3bfb7f6-
 
       - name: Refresh restored toolchain stamps and force-clean patched package
         working-directory: openwrt
         run: |
           set -euo pipefail
-          echo "staging/build cache hit: ${{ steps.restore-sb.outputs.cache-hit }}" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "staging/build cache-hit flag: ${{ steps.restore-sb.outputs.cache-hit }}" | tee -a "$GITHUB_STEP_SUMMARY"
           python3 scripts/tewa1108v/prep_build_cache.py
           make package/feeds/bcm685xx/bcm6856-pon/clean
 
@@ -141,6 +142,7 @@ jobs:
           echo "=== ccache stats before build ==="
           "$CCACHE_BIN" -s || true
           echo "=== ccache stats before build ===" >> "$GITHUB_STEP_SUMMARY"
+          echo "Build started at $(date -u +%H:%M:%S)" | tee -a "$GITHUB_STEP_SUMMARY"
           start=$(date +%s)
           make -j"$(nproc)" || make -j1 V=s
           end=$(date +%s)
@@ -151,7 +153,6 @@ jobs:
           "$CCACHE_BIN" -s >> "$GITHUB_STEP_SUMMARY" || true
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
-          # Stage dist/ immediately after a successful compile.
           cd "$GITHUB_WORKSPACE"
           mkdir -p dist
           shopt -s nullglob
@@ -203,8 +204,6 @@ jobs:
           printf '  %s\n' "${modules[@]}"
           test "${#modules[@]}" -gt 0
           for mod in "${modules[@]}"; do
-            # lbe_active_low= / los_gpio_is_sd= are new upstream optical_show fields
-            # absent from old b6fef76 driver and preserved in .rodata after strip.
             grep -aFq 'lbe_active_low=' "$mod"
             grep -aFq 'los_gpio_is_sd=' "$mod"
             grep -aFq 'i2c_rx_los_is_sd=' "$mod"

@@ -1,6 +1,6 @@
 --- a/feeds/bcm685xx/bcm6856-pon/files/usr/share/ucode/bcm6856/pon.uc
 +++ b/feeds/bcm685xx/bcm6856-pon/files/usr/share/ucode/bcm6856/pon.uc
-@@ -1400,6 +1400,26 @@
+@@ -1427,6 +1427,26 @@
  	return write_str(p, val);
  }
  
@@ -27,7 +27,7 @@
  function find_ethtool() {
  	for (let p in [ '/usr/sbin/ethtool', '/sbin/ethtool', '/usr/bin/ethtool' ]) {
  		if (fs.access(p, 'x'))
-@@ -1503,6 +1523,7 @@
+@@ -1530,6 +1550,7 @@
  	let warnings = [];
  	let en = to_bool(cfg.enabled) ? '1' : '0';
  	let allow_path = SYS_PON + '/laser_tx_allow';
@@ -35,7 +35,7 @@
  
  	/* Step 1: Force laser_tx_allow = 0 BEFORE changing identity/credentials/mode */
  	if (drv && fs.stat(allow_path)) {
-@@ -1526,7 +1547,10 @@
+@@ -1553,7 +1574,10 @@
  				target_mode, fac_caps.optical_wavelength || 'unknown'));
  			target_mode = 'auto';
  		}
@@ -47,7 +47,7 @@
  			applied.mode = target_mode;
  		else if (fs.access(SYS_PON + '/mode', 'w'))
  			push(warnings, 'Failed to apply PON mode to kernel sysfs: ' + target_mode);
-@@ -1565,13 +1589,16 @@
+@@ -1592,13 +1616,16 @@
  
  	/* Step 3: Reload bcm6856-omcid (SIGHUP) so daemon has fresh credentials/profile BEFORE laser turns on */
  	let omci_reloaded = reload_omcid();
