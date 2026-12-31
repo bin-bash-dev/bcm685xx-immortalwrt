@@ -1,5 +1,5 @@
-name: TEWA-1108V Build-19 EPON RX
-run-name: TEWA-1108V EPON RX · ${{ github.sha }}
+name: TEWA-1108V crysister upstream sync
+run-name: TEWA-1108V crysister upstream · ${{ github.sha }}
 
 on:
   workflow_dispatch:
@@ -17,27 +17,29 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     env:
-      # Pure crysister baseline. BUILD19_BASE predates the single-OS layout change
-      # so dual-OS / stock / Factory / U-Boot layout is preserved.
-      BUILD19_BASE: 730fca725e99a8c70c2bbdf0a473c35cf9fd4cf6
-      BCM_FEED: b6fef76eda49ae7d3be26ab4fe7ebeaa57f9b522
-      # Fixed cache generation key for staging_dir/build_dir and ccache.
-      # GitHub caches are immutable per key: using a constant key per pinned base
-      # avoids saving multi-GB caches on every SHA and evicting the repo's 10 GB
-      # cache quota. Bump CACHE_GEN only when you intentionally want to re-save
-      # a refreshed staging_dir/build_dir/ccache snapshot.
-      CACHE_GEN: v9-crys-1
+      # Pure crysister upstream. Pins track the paired 2026-12-31 upstream sync
+      # (GN28L97B RX SD polarity, active-low LBE pon_lbe_n and stock 10G PON stack).
+      # DTS flash partitions (loader + image UBI), Factory, U-Boot and upgrade layout
+      # remain 100% upstream crysister (verified in verify_upstream_align.py).
+      BUILD19_BASE: a1bc29f858cd192b5a7485cbc9b2d3dca3bfb7f6
+      BCM_FEED: b1a08ee45cf0dc0054afbbd7b7d24b60104fa788
+      # Fixed-generation cache key for staging_dir/build_dir.
+      # GitHub-hosted runners are fresh VMs and GitHub cache entries are immutable
+      # per exact key. Keeping one constant key per base/feed/CACHE_GEN avoids
+      # creating multi-GB entries on every commit and evicting the 10 GB quota.
+      # Bump CACHE_GEN only when intentionally refreshing the snapshot.
+      CACHE_GEN: v10-upstream-1
       CCACHE_MAXSIZE: 2G
       CCACHE_COMPILERCHECK: content
     steps:
-      - name: Checkout the EPON patches and tests from this fork
+      - name: Checkout the build overlay patches and tests from this fork
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           path: overlay
           sparse-checkout: scripts/tewa1108v
           persist-credentials: false
 
-      - name: Checkout pure crysister Build-19 ImmortalWrt tree
+      - name: Checkout crysister ImmortalWrt tree
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: crysister/bcm685xx-immortalwrt
@@ -73,51 +75,35 @@ jobs:
           ./scripts/feeds update -a
           test "$(git -C feeds/bcm685xx rev-parse HEAD)" = "$BCM_FEED"
           ./scripts/feeds install -a
-          # Confirm the tree is still pure crysister before our patches are applied.
-          ! grep -q 'tewa_cfe_viq13_idle' target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_xrdp_main.c
 
       - name: Apply approved patches and run offline verification tests
         working-directory: openwrt
         run: |
           set -euo pipefail
-          xrdp=target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_xrdp_main.c
-          cp "$xrdp" "$RUNNER_TEMP/xrdp-before.c"
-
-          for p in stock-bbh-align.patch ep10g-xrdp.patch; do
-            git apply --check --whitespace=error "scripts/tewa1108v/$p"
-            git apply --whitespace=error "scripts/tewa1108v/$p"
-          done
-          python3 scripts/tewa1108v/check_rx.py "$RUNNER_TEMP/xrdp-before.c"
-
-          for p in bob-los.patch stock-pon-align.patch tx-monitor.patch tx-init-settle.patch tdma-apply.patch epon10g-laser-gate.patch; do
+          for p in stock-pon-align.patch tdma-apply.patch; do
             git -C feeds/bcm685xx apply -p3 --check --whitespace=error "$PWD/scripts/tewa1108v/$p"
             git -C feeds/bcm685xx apply -p3 --whitespace=error "$PWD/scripts/tewa1108v/$p"
           done
 
+          # Upstream keeps the Safe Release Order and laser gating natively; our only
+          # feed changes are the two patches above (asserted inside verify_upstream_align.py).
+          python3 scripts/tewa1108v/verify_upstream_align.py
+          python3 scripts/tewa1108v/test_tdma_apply.py feeds/bcm685xx/bcm6856-pon/files/usr/share/ucode/bcm6856/pon.uc
+
           # Verify user-approved removals are absent from shipped sources.
-          ! grep -qE 'tewa_cfe_viq13_idle|tewa_pon_pool_guard' "$xrdp"
+          ! grep -q 'tewa_pon_pool_guard' feeds/bcm685xx/bcm6856-pon/kmod/*.[ch]
           ! grep -q 'keep_synced_auto' feeds/bcm685xx/bcm6856-pon/files/usr/share/ucode/bcm6856/pon.uc
           ! grep -q 'bcm6856_pon_take_tx_fault_locked' feeds/bcm685xx/bcm6856-pon/kmod/*.[ch]
-          ! grep -q 'raw\[14\]' feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_bob.c
-          ! grep -q 'tewa_reorder_ready' feeds/bcm685xx/bcm6856-rnr-offload/runner/*.S
-
-          # Host-compiled unit and equivalence tests on the real patched functions.
-          python3 scripts/tewa1108v/test_tdma_apply.py feeds/bcm685xx/bcm6856-pon/files/usr/share/ucode/bcm6856/pon.uc
-          for t in test_rx_balance test_tx_monitor test_ep10g_trace test_epon_laser_gate; do
-            python3 "scripts/tewa1108v/${t}.py" > "$RUNNER_TEMP/${t}.c"
-            cc -std=c11 -Wall -Werror "$RUNNER_TEMP/${t}.c" -o "$RUNNER_TEMP/${t}"
-            "$RUNNER_TEMP/${t}"
-          done
 
           cp configs/bcm685xx.config .config
-          # Disable mtime-based AUTOREBUILD rdeps so restored build_dir stamps from a fresh
-          # checkout do not trigger spurious rebuilds of unchanged packages.
-          printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n# CONFIG_AUTOREBUILD is not set\n' >> .config
+          # PPPoE dial-up stack + LuCI PPPoE protocol page for manual PPPoE setup.
+          printf '\nCONFIG_PACKAGE_ppp=y\nCONFIG_PACKAGE_ppp-mod-pppoe=y\nCONFIG_PACKAGE_luci-proto-ppp=y\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n# CONFIG_AUTOREBUILD is not set\n' >> .config
           make defconfig
-          for line in 'CONFIG_DEVEL=y' 'CONFIG_CCACHE=y' '# CONFIG_AUTOREBUILD is not set'; do
+          for line in 'CONFIG_DEVEL=y' 'CONFIG_CCACHE=y' '# CONFIG_AUTOREBUILD is not set' \
+                      'CONFIG_PACKAGE_ppp=y' 'CONFIG_PACKAGE_ppp-mod-pppoe=y' 'CONFIG_PACKAGE_luci-proto-ppp=y'; do
             grep -Fx "$line" .config
           done
-          for opt in TARGET_bcmbca_generic_DEVICE_tianyi_tewa_1108v TARGET_ROOTFS_INITRAMFS TARGET_ROOTFS_SQUASHFS PACKAGE_kmod-bcm6856-pon PACKAGE_bcm6856-pon PACKAGE_ppp-mod-pppoe; do
+          for opt in TARGET_bcmbca_generic_DEVICE_tianyi_tewa_1108v TARGET_ROOTFS_INITRAMFS TARGET_ROOTFS_SQUASHFS PACKAGE_kmod-bcm6856-pon PACKAGE_bcm6856-pon; do
             grep -Fx "CONFIG_${opt}=y" .config
           done
           ./scripts/feeds list -fs > "$RUNNER_TEMP/feeds.lock"
@@ -130,32 +116,27 @@ jobs:
           key: tewa-dl-${{ runner.os }}-${{ hashFiles('openwrt/feeds.conf', 'openwrt/include/kernel-6.18') }}
           restore-keys: tewa-dl-${{ runner.os }}-
 
-      - name: Cache compiler objects (ccache, stable generation key)
+      - name: Cache compiler objects (ccache, content-hashed)
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: openwrt/.ccache
           key: tewa-cc-${{ runner.arch }}-${{ env.BCM_FEED }}-${{ env.CACHE_GEN }}
           restore-keys: |
-            tewa-cc-${{ runner.arch }}-${{ env.BCM_FEED }}-
+            tewa-cc-${{ runner.arch }}-
 
-      - name: Cache staging_dir and build_dir (toolchain + built packages)
+      - name: Cache staging_dir and build_dir (exact generation key only)
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: |
             openwrt/staging_dir
             openwrt/build_dir
           key: tewa-sb-${{ runner.os }}-${{ env.BUILD19_BASE }}-${{ env.BCM_FEED }}-${{ env.CACHE_GEN }}
-          restore-keys: |
-            tewa-sb-${{ runner.os }}-${{ env.BUILD19_BASE }}-${{ env.BCM_FEED }}-
 
       - name: Refresh restored toolchain stamps and force-clean patched package
         working-directory: openwrt
         run: |
           set -euo pipefail
           python3 scripts/tewa1108v/prep_build_cache.py
-          # Rebuild bcm6856-pon unconditionally using OpenWrt's own clean target.
-          # Kernel changes in files-6.18 change the kernel .prepared_<md5> stamp so
-          # OpenWrt re-prepares and rebuilds the kernel automatically (with ccache).
           make package/feeds/bcm685xx/bcm6856-pon/clean
 
       - name: Download and build only ImmortalWrt
@@ -186,12 +167,11 @@ jobs:
           modules=(openwrt/build_dir/target-*/root-*/lib/modules/*/bcm6856_pon.ko)
           test "${#modules[@]}" -gt 0
           for mod in "${modules[@]}"; do
-            grep -aFq first_tx_source= "$mod"
-            grep -aFq 'XPCSTX ready poll timed out' "$mod"
+            grep -aFq 'laser TX enabled (all interlocks passed' "$mod"
             cmp -s "${modules[0]}" "$mod"
           done
-          # Anti-stale guard: rootfs .ko must be identical to this build's freshly
-          # compiled package .ko, and rootfs pon.uc must equal our patched source pon.uc.
+          # Anti-stale guard: rootfs .ko must equal this build's freshly compiled .ko,
+          # and rootfs pon.uc must equal our patched source pon.uc.
           built_ko=(openwrt/build_dir/target-*/bcm6856-pon-*/kmod/bcm6856_pon.ko)
           test "${#built_ko[@]}" -eq 1
           cmp -s "${built_ko[0]}" "${modules[0]}"
@@ -215,7 +195,8 @@ jobs:
             fdtget "$image" /configurations/config-1 description | grep -F tianyi_tewa_1108v
             test "$(stat -c %s "$image")" -lt 100000000
           done
-          test "$(stat -c %s "${sys[0]}")" -le $(( (300 - 8) * 126976 ))
+          # FIT sysupgrade must fit inside the device's existing 62.6 MB owrt UBI volume.
+          test "$(stat -c %s "${sys[0]}")" -lt 60000000
           grep -E '^kmod-bcm6856-pon - 6[.]18[.]' "${manifest[0]}"
           grep -E '^ppp-mod-pppoe - ' "${manifest[0]}"
           cp "${ram[0]}" "${sys[0]}" "${manifest[0]}" "$GITHUB_WORKSPACE/dist/"
@@ -234,7 +215,7 @@ jobs:
       - name: Upload test images (no Release or flashing)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: tewa1108v-ep10g-rx-${{ github.run_number }}-${{ github.run_attempt }}
+          name: tewa1108v-crys-upstream-${{ github.run_number }}-${{ github.run_attempt }}
           path: dist/
           if-no-files-found: error
           retention-days: 14
