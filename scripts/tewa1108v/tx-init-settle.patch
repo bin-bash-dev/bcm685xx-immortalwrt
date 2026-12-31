@@ -1,0 +1,88 @@
+--- a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_bob.c
++++ b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_bob.c
+@@ -882,41 +882,56 @@
+ 	 *   3. Clear GN28L97B Soft TX Disable (A2h[0x6E] &= ~0x40)
+ 	 *   4. Assert hardware TX power rail GPIO 12 = 1
+ 	 */
++	ret = bob_write_runtime_password(pon);
++	if (ret)
++		goto fail_off;
++
++	ret = bob_i2c_write_u8(pon, GN28L97B_REG_PAGE_SEL, 0x80);
++	if (ret)
++		goto fail_off;
++	ret = bob_i2c_read_u8(pon, GN28L97B_P80_REG_CTRL, &v);
++	if (ret)
++		goto fail_off;
++	ret = bob_i2c_write_u8(pon, GN28L97B_P80_REG_CTRL,
++			       v & ~GN28L97B_P80_ROGUE_INHIBIT);
++	if (ret)
++		goto fail_off;
++
++	ret = bob_i2c_write_u8(pon, GN28L97B_REG_PAGE_SEL, 0x00);
++	if (ret)
++		goto fail_off;
++	ret = bob_i2c_read_u8(pon, GN28L97B_REG_STATUS, &v);
++	if (ret)
++		goto fail_off;
++	ret = bob_i2c_write_u8(pon, GN28L97B_REG_STATUS,
++			       v & ~GN28L97B_STATUS_SOFT_TX_DIS);
++	if (ret)
++		goto fail_off;
++
++	if (pon->tx_power_gpio)
++		gpiod_set_value_cansleep(pon->tx_power_gpio, 1);
++
++	/* Keep LBE/OE off through the SFF-8472 t_init window. Sample the
++	 * powered module before allowing optical output, without retrying TX.
++	 */
++	msleep(300);
++	(void)tewa_poll_tx_guard(pon, "settle");
++	if (bcm6856_pon_bob_check_interlocks(pon, &reason)) {
++		ret = -EPERM;
++		goto fail_off;
++	}
++	pon->mac.laser_inhibit_mask &= ~PON_LASER_INH_USER_DIS;
++	if (pon->mac.laser_inhibit_mask != 0U) {
++		reason = "inhibit_mask_nonzero";
++		ret = -EPERM;
++		goto fail_off;
++	}
+ 	bcm6856_pon_serdes_set_laser_oe(pon, true);
+ 	if (!bcm6856_pon_serdes_get_laser_oe(pon)) {
+ 		reason = "serdes_oe_blocked";
+ 		ret = -EPERM;
+ 		goto fail_off;
+ 	}
+-
+-	ret = bob_write_runtime_password(pon);
+-	if (ret)
+-		goto fail_off;
+-
+-	ret = bob_i2c_write_u8(pon, GN28L97B_REG_PAGE_SEL, 0x80);
+-	if (ret)
+-		goto fail_off;
+-	ret = bob_i2c_read_u8(pon, GN28L97B_P80_REG_CTRL, &v);
+-	if (ret)
+-		goto fail_off;
+-	ret = bob_i2c_write_u8(pon, GN28L97B_P80_REG_CTRL,
+-			       v & ~GN28L97B_P80_ROGUE_INHIBIT);
+-	if (ret)
+-		goto fail_off;
+-
+-	ret = bob_i2c_write_u8(pon, GN28L97B_REG_PAGE_SEL, 0x00);
+-	if (ret)
+-		goto fail_off;
+-	ret = bob_i2c_read_u8(pon, GN28L97B_REG_STATUS, &v);
+-	if (ret)
+-		goto fail_off;
+-	ret = bob_i2c_write_u8(pon, GN28L97B_REG_STATUS,
+-			       v & ~GN28L97B_STATUS_SOFT_TX_DIS);
+-	if (ret)
+-		goto fail_off;
+-
+-	if (pon->tx_power_gpio)
+-		gpiod_set_value_cansleep(pon->tx_power_gpio, 1);
+ 
+ 	pon->laser_tx_allow = true;
+ 	(void)tewa_poll_tx_guard(pon, "postcheck");

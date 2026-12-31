@@ -24,7 +24,7 @@ def between(text, start, end):
 header = checked("bcm6856_pon.h",
                  "f7dab676c3543ef4d922d26a11c4de9fd18557827feef3d2e499c1b3265219c3")
 bob = checked("bcm6856_pon_bob.c",
-              "ec369f58665072ad3fbb96bf051a8ec0bb2f2fb0c0baa4fba2e92a68bf76285b")
+              "204b4e70db0fecb09cfc7e754dcc1888d00aecbe5f72e962d6822a6839210903")
 main = checked("bcm6856_pon_main.c",
                "313e02af4992f733aa3b883b636546fbf74b3221e4e0a0a04c75b34a441195fe")
 
@@ -58,14 +58,15 @@ struct bcm6856_pon_dev {
 };
 
 static struct bcm6856_pon_dev dev, *g_pon_dev = &dev;
-static int rail, los, starts, reads, error_at;
-static bool oe, lost_page, stuck, no_ddm;
+static int rail, los, starts, reads, error_at, settle_ms;
+static bool oe, lost_page, stuck, no_ddm, settled, persistent;
 static u8 status, control, fault, p80_fault, off_power;
 
 #define gpiod_get_value_cansleep(pin) (*(pin))
 #define gpiod_set_value_cansleep(pin, v) do { *(pin) = (v); starts += (v); } while (0)
 #define bcm6856_pon_serdes_set_laser_oe(p, v) (oe = (v))
 #define bcm6856_pon_serdes_get_laser_oe(p) (oe)
+#define msleep(v) do { settle_ms += (v); settled = true; } while (0)
 #define bcm6856_pon_uw01_to_mdbm(n) (0)
 #define bcm6856_pon_mode_supported_by_bob(p, mode) (true)
 #define bcm6856_pon_log_event(...) ((void)0)
@@ -82,12 +83,13 @@ static int bob_i2c_read(struct bcm6856_pon_dev *p, u8 reg, u8 *out, size_t len)
         out[2] = 0x80; /* plausible supply voltage */
         out[7] = off_power;
         out[9] = 55;
-        out[GN28L97B_REG_STATUS - reg] = status | (reads == error_at ? fault : 0);
+        out[GN28L97B_REG_STATUS - reg] = status |
+            ((reads == error_at && (!settled || persistent)) ? fault : 0);
     } else {
         assert(reg == 0x80);
         if (reads == error_at && lost_page) return -EIO;
         out[GN28L97B_P80_REG_CTRL - reg] = control;
-        if (reads == error_at) out[GN28L97B_P80_REG_STATUS - reg] = p80_fault;
+        if (reads >= error_at) out[GN28L97B_P80_REG_STATUS - reg] = p80_fault;
     }
     return 0;
 }
@@ -126,8 +128,8 @@ static void reset_fixture(void)
     dev.tx_power_gpio = &rail;
     dev.los_gpio = &los;
     dev.mode = dev.active_mode = BCM6856_PON_MODE_EPON_D10G;
-    rail = los = starts = reads = 0;
-    oe = lost_page = stuck = no_ddm = false;
+    rail = los = starts = reads = settle_ms = 0;
+    oe = lost_page = stuck = no_ddm = settled = persistent = false;
     error_at = 2;
     status = GN28L97B_STATUS_SOFT_TX_DIS;
     control = GN28L97B_P80_ROGUE_INHIBIT;
@@ -151,9 +153,10 @@ int main(void)
 
     reset_fixture();
     fault = GN28L97B_STATUS_TX_FAULT;
+    persistent = true;
     rejected("tx_fault", 1);
-    assert(dev.bob.rogue_latched && !dev.bob.tx_monitor_latched);
-    assert(first->allowed && first->gpio && first->oe && first->p80_valid);
+    assert(settle_ms == 300 && dev.bob.rogue_latched && !dev.bob.tx_monitor_latched);
+    assert(!first->allowed && first->gpio && !first->oe && first->p80_valid);
     assert(!first->p80_ctrl && first->status == fault);
     assert(!bcm6856_pon_bob_poll_ddm(&dev) && !dev.bob.tx_fault);
     assert(bcm6856_pon_bob_check_interlocks(&dev, &reason) == -EPERM);
@@ -161,7 +164,7 @@ int main(void)
     int size = optical_show(NULL, NULL, buf);
     assert(size > 0 && size < 4096 && size == (int)strlen(buf));
     assert(strstr(buf, "tx_fault=0\n") && strstr(buf, "rogue_latched=1\n"));
-    assert(strstr(buf, "first_tx_phase=postcheck\n"));
+    assert(strstr(buf, "first_tx_phase=settle\n"));
     assert(strstr(buf, "first_tx_source=tx_fault\n") && strstr(buf, "first_tx_a2=0x04\n"));
     off_power = 101;
     assert(!bcm6856_pon_bob_poll_ddm(&dev));
@@ -182,14 +185,14 @@ int main(void)
     rejected("rogue_onu", 0);
     assert(!strcmp(first->source, "unarmed_ddm"));
 
-    for (int check = 1; check <= 2; check++) {
+    for (int check = 1; check <= 3; check++) {
         reset_fixture();
         error_at = check; lost_page = true;
-        rejected("tx_monitor_unverified", check - 1);
+        rejected("tx_monitor_unverified", check > 1);
         assert(!first->p80_valid && !first->p80_ctrl && !first->p80_status);
         assert(first->ddm_valid && !strcmp(first->source, "p80_unavailable"));
-        assert(!dev.bob.rogue_latched && dev.bob.tx_monitor_latched == (check == 2));
-        if (check == 2) {
+        assert(!dev.bob.rogue_latched && dev.bob.tx_monitor_latched == (check == 3));
+        if (check == 3) {
             assert(!bcm6856_pon_bob_poll_ddm(&dev) && dev.bob.p80_valid);
             assert(bcm6856_pon_bob_check_interlocks(&dev, &reason) == -EPERM);
             assert(dev.bob.critical_alarm && !strcmp(reason, "tx_monitor_unverified"));
@@ -197,7 +200,7 @@ int main(void)
 
         reset_fixture();
         error_at = check; no_ddm = true;
-        rejected("bob_not_present", check - 1);
+        rejected("bob_not_present", check > 1);
         assert(!first->ddm_valid && !first->p80_valid && !first->status);
         assert(!strcmp(first->source, "ddm_unavailable"));
     }
@@ -220,14 +223,20 @@ int main(void)
 
     reset_fixture();
     assert(!bcm6856_pon_bob_set_tx_allow(&dev, true));
-    assert(starts == 1 && reads == 2 && !first->source);
-    error_at = 3; lost_page = true;
+    assert(starts == 1 && reads == 3 && settle_ms == 300 && oe && rail && !first->source);
+    error_at = 4; lost_page = true;
     assert(!bcm6856_pon_bob_poll_ddm(&dev));
     assert(dev.bob.tx_monitor_latched && !strcmp(first->phase, "poll"));
     assert(dev.mac.laser_inhibit_mask && !dev.bob.laser_tx_enabled);
     assert(!bcm6856_pon_bob_set_tx_allow(&dev, false) && !oe && !rail);
     assert(!strcmp(first->source, "p80_unavailable"));
-    puts("[OK] TEWA TX guard: transient A2 / P80 / missing readback / monitor latch / off / original interlocks");
+
+    reset_fixture();
+    fault = GN28L97B_STATUS_TX_FAULT;
+    assert(!bcm6856_pon_bob_set_tx_allow(&dev, true));
+    assert(settle_ms == 300 && reads == 3 && oe && rail);
+    assert(!first->source && !dev.bob.rogue_latched && !dev.bob.tx_monitor_latched);
+    puts("[OK] TEWA TX guard: transient A2 / settle / P80 / missing readback / monitor latch / off / original interlocks");
     return 0;
 }
 ''')
