@@ -22,11 +22,11 @@ def between(text, start, end):
 
 
 header = checked("bcm6856_pon.h",
-                 "f7dab676c3543ef4d922d26a11c4de9fd18557827feef3d2e499c1b3265219c3")
+                 "84d8eca0425541ce9955f233bdd1879f0339d517d1faa4341e6a0d702be7bbd6")
 bob = checked("bcm6856_pon_bob.c",
-              "204b4e70db0fecb09cfc7e754dcc1888d00aecbe5f72e962d6822a6839210903")
+              "106a1e289c33cd19b05e90be4d091fd2e852897068d7c5657839addadc5eac83")
 main = checked("bcm6856_pon_main.c",
-               "313e02af4992f733aa3b883b636546fbf74b3221e4e0a0a04c75b34a441195fe")
+               "5d802a785ec8d676dbbb94ed2f1e6e77d2a1d8ee4bbcc8aeb3993341fdc431c2")
 
 print(r'''
 #include <assert.h>

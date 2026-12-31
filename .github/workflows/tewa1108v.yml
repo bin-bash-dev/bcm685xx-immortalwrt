@@ -8,8 +8,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: tewa1108v-${{ github.ref }}-${{ github.sha }}
-  cancel-in-progress: false
+  group: tewa1108v-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -17,35 +17,32 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     env:
+      # Pure crysister baseline. BUILD19_BASE predates the single-OS layout change
+      # so dual-OS / stock / Factory / U-Boot layout is preserved.
       BUILD19_BASE: 730fca725e99a8c70c2bbdf0a473c35cf9fd4cf6
       BCM_FEED: b6fef76eda49ae7d3be26ab4fe7ebeaa57f9b522
-      BUILDER: 33bdd81fbda8a3716ab327c61cf5fb9199db91a6
+      # Fixed cache generation key for staging_dir/build_dir and ccache.
+      # GitHub caches are immutable per key: using a constant key per pinned base
+      # avoids saving multi-GB caches on every SHA and evicting the repo's 10 GB
+      # cache quota. Bump CACHE_GEN only when you intentionally want to re-save
+      # a refreshed staging_dir/build_dir/ccache snapshot.
+      CACHE_GEN: v9-crys-1
       CCACHE_MAXSIZE: 2G
       CCACHE_COMPILERCHECK: content
     steps:
-      - name: Checkout the RX fixes from this fork
+      - name: Checkout the EPON patches and tests from this fork
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           path: overlay
           sparse-checkout: scripts/tewa1108v
           persist-credentials: false
 
-      # The Build-19 helper targets the original XRDP entry points and UBI layout.
-      # Keep the source and the fork overlay independently reproducible.
-      - name: Checkout the verified Build-19-compatible ImmortalWrt tree
+      - name: Checkout pure crysister Build-19 ImmortalWrt tree
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: crysister/bcm685xx-immortalwrt
           ref: ${{ env.BUILD19_BASE }}
           path: openwrt
-          persist-credentials: false
-
-      - name: Checkout the exact Build-19 helpers, not its release workflow
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          repository: QinShuaii/bcm685xx-tewa1108v-build
-          ref: ${{ env.BUILDER }}
-          path: builder
           persist-credentials: false
 
       - name: Install build dependencies
@@ -60,16 +57,14 @@ jobs:
           sudo apt-get clean
           df -h .
 
-      - name: Resolve pinned feeds and apply Build-19 baseline
+      - name: Resolve pinned crysister feeds
         run: |
           set -euo pipefail
-          test "$(git -C builder rev-parse HEAD)" = "$BUILDER"
-          test "$(git -C overlay rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git -C openwrt rev-parse HEAD)" = "$BUILD19_BASE"
+          test "$(git -C overlay rev-parse HEAD)" = "$GITHUB_SHA"
           test ! -e openwrt/scripts/tewa1108v
           mkdir openwrt/scripts/tewa1108v
           cp overlay/scripts/tewa1108v/*.{patch,py} openwrt/scripts/tewa1108v/
-          # Use the fork revision for the image label; profiles.json keeps the source commit.
           test ! -e openwrt/version
           printf 'r0-%s\n' "${GITHUB_SHA:0:7}" > openwrt/version
           (cd openwrt && test "$(./scripts/getver.sh)" = "r0-${GITHUB_SHA:0:7}")
@@ -78,70 +73,113 @@ jobs:
           ./scripts/feeds update -a
           test "$(git -C feeds/bcm685xx rev-parse HEAD)" = "$BCM_FEED"
           ./scripts/feeds install -a
-          cd ..
-          python3 builder/patch_pon.py
-          python3 builder/test_pon_diag.py
+          # Confirm the tree is still pure crysister before our patches are applied.
+          ! grep -q 'tewa_cfe_viq13_idle' target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_xrdp_main.c
 
-      - name: Apply board-specific EPON RX delta and check scope
+      - name: Apply approved patches and run offline verification tests
         working-directory: openwrt
         run: |
           set -euo pipefail
-          cp target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_xrdp_main.c "$RUNNER_TEMP/xrdp-before.c"
-          git apply --check --whitespace=error scripts/tewa1108v/ep10g-viq7.patch
-          git apply --whitespace=error scripts/tewa1108v/ep10g-viq7.patch
+          xrdp=target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_xrdp_main.c
+          cp "$xrdp" "$RUNNER_TEMP/xrdp-before.c"
+
+          for p in stock-bbh-align.patch ep10g-xrdp.patch; do
+            git apply --check --whitespace=error "scripts/tewa1108v/$p"
+            git apply --whitespace=error "scripts/tewa1108v/$p"
+          done
           python3 scripts/tewa1108v/check_rx.py "$RUNNER_TEMP/xrdp-before.c"
-          git apply --check --whitespace=error scripts/tewa1108v/ep10g-viq6-lan.patch
-          git apply --whitespace=error scripts/tewa1108v/ep10g-viq6-lan.patch
-          python3 scripts/tewa1108v/test_rx_balance.py > "$RUNNER_TEMP/tewa-rx.c"
-          cc -std=c11 -Wall -Werror "$RUNNER_TEMP/tewa-rx.c" -o "$RUNNER_TEMP/tewa-rx"
-          "$RUNNER_TEMP/tewa-rx"
-          # Patch the pinned BCM feed only after the Build-19 helper has run.
-          monitor="$PWD/scripts/tewa1108v/tx-monitor.patch"
-          git -C feeds/bcm685xx apply -p3 --check --whitespace=error "$monitor"
-          git -C feeds/bcm685xx apply -p3 --whitespace=error "$monitor"
-          settle="$PWD/scripts/tewa1108v/tx-init-settle.patch"
-          git -C feeds/bcm685xx apply -p3 --check --whitespace=error "$settle"
-          git -C feeds/bcm685xx apply -p3 --whitespace=error "$settle"
-          tdma="$PWD/scripts/tewa1108v/tdma-apply.patch"
-          git -C feeds/bcm685xx apply -p3 --check --whitespace=error "$tdma"
-          git -C feeds/bcm685xx apply -p3 --whitespace=error "$tdma"
+
+          for p in bob-los.patch stock-pon-align.patch tx-monitor.patch tx-init-settle.patch tdma-apply.patch epon10g-laser-gate.patch; do
+            git -C feeds/bcm685xx apply -p3 --check --whitespace=error "$PWD/scripts/tewa1108v/$p"
+            git -C feeds/bcm685xx apply -p3 --whitespace=error "$PWD/scripts/tewa1108v/$p"
+          done
+
+          # Verify user-approved removals are absent from shipped sources.
+          ! grep -qE 'tewa_cfe_viq13_idle|tewa_pon_pool_guard' "$xrdp"
+          ! grep -q 'keep_synced_auto' feeds/bcm685xx/bcm6856-pon/files/usr/share/ucode/bcm6856/pon.uc
+          ! grep -q 'bcm6856_pon_take_tx_fault_locked' feeds/bcm685xx/bcm6856-pon/kmod/*.[ch]
+          ! grep -q 'raw\[14\]' feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_bob.c
+          ! grep -q 'tewa_reorder_ready' feeds/bcm685xx/bcm6856-rnr-offload/runner/*.S
+
+          # Host-compiled unit and equivalence tests on the real patched functions.
           python3 scripts/tewa1108v/test_tdma_apply.py feeds/bcm685xx/bcm6856-pon/files/usr/share/ucode/bcm6856/pon.uc
-          python3 ../builder/test_pon_diag.py feeds/bcm685xx/bcm6856-pon/kmod
-          python3 scripts/tewa1108v/test_tx_monitor.py > "$RUNNER_TEMP/tewa-guard.c"
-          cc -std=c11 -Wall -Werror "$RUNNER_TEMP/tewa-guard.c" -o "$RUNNER_TEMP/tewa-guard"
-          "$RUNNER_TEMP/tewa-guard"
+          for t in test_rx_balance test_tx_monitor test_ep10g_trace test_epon_laser_gate; do
+            python3 "scripts/tewa1108v/${t}.py" > "$RUNNER_TEMP/${t}.c"
+            cc -std=c11 -Wall -Werror "$RUNNER_TEMP/${t}.c" -o "$RUNNER_TEMP/${t}"
+            "$RUNNER_TEMP/${t}"
+          done
+
           cp configs/bcm685xx.config .config
-          printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> .config
+          # Disable mtime-based AUTOREBUILD rdeps so restored build_dir stamps from a fresh
+          # checkout do not trigger spurious rebuilds of unchanged packages.
+          printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n# CONFIG_AUTOREBUILD is not set\n' >> .config
           make defconfig
+          for line in 'CONFIG_DEVEL=y' 'CONFIG_CCACHE=y' '# CONFIG_AUTOREBUILD is not set'; do
+            grep -Fx "$line" .config
+          done
           for opt in TARGET_bcmbca_generic_DEVICE_tianyi_tewa_1108v TARGET_ROOTFS_INITRAMFS TARGET_ROOTFS_SQUASHFS PACKAGE_kmod-bcm6856-pon PACKAGE_bcm6856-pon PACKAGE_ppp-mod-pppoe; do
             grep -Fx "CONFIG_${opt}=y" .config
           done
           ./scripts/feeds list -fs > "$RUNNER_TEMP/feeds.lock"
           echo "CCACHE_DIR=$PWD/.ccache" >> "$GITHUB_ENV"
 
-      - name: Cache upstream sources
+      - name: Cache upstream sources (dl)
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: openwrt/dl
           key: tewa-dl-${{ runner.os }}-${{ hashFiles('openwrt/feeds.conf', 'openwrt/include/kernel-6.18') }}
           restore-keys: tewa-dl-${{ runner.os }}-
 
-      - name: Cache compiler objects
+      - name: Cache compiler objects (ccache, stable generation key)
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: openwrt/.ccache
-          key: tewa-cc-${{ runner.arch }}-${{ env.BCM_FEED }}-${{ github.sha }}
-          restore-keys: tewa-cc-${{ runner.arch }}-${{ env.BCM_FEED }}-
+          key: tewa-cc-${{ runner.arch }}-${{ env.BCM_FEED }}-${{ env.CACHE_GEN }}
+          restore-keys: |
+            tewa-cc-${{ runner.arch }}-${{ env.BCM_FEED }}-
+
+      - name: Cache staging_dir and build_dir (toolchain + built packages)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            openwrt/staging_dir
+            openwrt/build_dir
+          key: tewa-sb-${{ runner.os }}-${{ env.BUILD19_BASE }}-${{ env.BCM_FEED }}-${{ env.CACHE_GEN }}
+          restore-keys: |
+            tewa-sb-${{ runner.os }}-${{ env.BUILD19_BASE }}-${{ env.BCM_FEED }}-
+
+      - name: Refresh restored toolchain stamps and force-clean patched package
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          python3 scripts/tewa1108v/prep_build_cache.py
+          # Rebuild bcm6856-pon unconditionally using OpenWrt's own clean target.
+          # Kernel changes in files-6.18 change the kernel .prepared_<md5> stamp so
+          # OpenWrt re-prepares and rebuilds the kernel automatically (with ccache).
+          make package/feeds/bcm685xx/bcm6856-pon/clean
 
       - name: Download and build only ImmortalWrt
         working-directory: openwrt
         run: |
           set -euo pipefail
-          make download -j8
+          make download -j"$(nproc)"
           df -h .
+          CCACHE_BIN="$PWD/staging_dir/host/bin/ccache"
+          if [ ! -x "$CCACHE_BIN" ]; then CCACHE_BIN="ccache"; fi
+          echo "=== ccache stats before build ==="
+          "$CCACHE_BIN" -s || true
+          echo "=== ccache stats before build ===" >> "$GITHUB_STEP_SUMMARY"
+          start=$(date +%s)
           make -j"$(nproc)" || make -j1 V=s
+          end=$(date +%s)
+          echo "Build duration: $(( (end - start) / 60 ))m $(( (end - start) % 60 ))s ($((end - start))s)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "=== ccache stats after build ==="
+          "$CCACHE_BIN" -s || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          "$CCACHE_BIN" -s >> "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Verify images, manifests and size limits
+      - name: Verify images, anti-stale checks, manifests and size limits
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -149,14 +187,21 @@ jobs:
           test "${#modules[@]}" -gt 0
           for mod in "${modules[@]}"; do
             grep -aFq first_tx_source= "$mod"
+            grep -aFq 'XPCSTX ready poll timed out' "$mod"
             cmp -s "${modules[0]}" "$mod"
           done
+          # Anti-stale guard: rootfs .ko must be identical to this build's freshly
+          # compiled package .ko, and rootfs pon.uc must equal our patched source pon.uc.
+          built_ko=(openwrt/build_dir/target-*/bcm6856-pon-*/kmod/bcm6856_pon.ko)
+          test "${#built_ko[@]}" -eq 1
+          cmp -s "${built_ko[0]}" "${modules[0]}"
           sha256sum "${modules[0]}"
           userspace=(openwrt/build_dir/target-*/root-*/usr/share/ucode/bcm6856/pon.uc)
           test "${#userspace[@]}" -gt 0
+          uc_src=openwrt/feeds/bcm685xx/bcm6856-pon/files/usr/share/ucode/bcm6856/pon.uc
           for uc in "${userspace[@]}"; do
             grep -Fxq 'function wait_for_tdma_ready() {' "$uc"
-            cmp -s "${userspace[0]}" "$uc"
+            cmp -s "$uc_src" "$uc"
           done
           sha256sum "${userspace[0]}"
           mkdir dist
@@ -180,8 +225,8 @@ jobs:
           cd "$GITHUB_WORKSPACE/dist"
           test "$(cat version.buildinfo)" = "r0-${GITHUB_SHA:0:7}"
           jq -e --arg base "$BUILD19_BASE" '.git_commit == $base' profiles.json >/dev/null
-          printf 'firmware=%s\nsource=%s\nbuilder=%s\nfeed=%s\n' \
-            "$GITHUB_SHA" "$BUILD19_BASE" "$BUILDER" "$BCM_FEED" > revisions.txt
+          printf 'firmware=%s\nsource=%s\nfeed=%s\n' \
+            "$GITHUB_SHA" "$BUILD19_BASE" "$BCM_FEED" > revisions.txt
           sha256sum * > SHA256SUMS
           sha256sum -c SHA256SUMS
           cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,156 @@
+diff --git a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon.h b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon.h
+index 90400ed..4111fd9 100644
+--- a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon.h
++++ b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon.h
+@@ -810,6 +810,7 @@ void bcm6856_pon_ngpon_irq_work(struct bcm6856_pon_dev *pon);
+ int bcm6856_pon_epon_init(struct bcm6856_pon_dev *pon,
+ 			  enum bcm6856_pon_mode mode);
+ void bcm6856_pon_epon_stop(struct bcm6856_pon_dev *pon);
++void bcm6856_pon_epon_set_laser_gate(struct bcm6856_pon_dev *pon, bool enable);
+ void bcm6856_pon_epon_poll(struct bcm6856_pon_dev *pon);
+ void bcm6856_pon_epon_rx_frame(struct bcm6856_pon_dev *pon,
+ 			       const u8 *data, u32 len, u8 llid_idx,
+diff --git a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_epon.c b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_epon.c
+index 99a9e52..4900647 100644
+--- a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_epon.c
++++ b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_epon.c
+@@ -53,6 +53,13 @@
+ #define XIF_OFF				0x2800U
+ #define XPCSRX_OFF			0x3000U
+ #define XPCSTX_OFF			0x3800U
++#define XPCSTX_TX_CONTROL		(XPCSTX_OFF + 0x000U)
++#define XPCSTX_TX_LASER_TIME		(XPCSTX_OFF + 0x044U)
++#define XPCSTX_TX_MAC_MODE		(XPCSTX_OFF + 0x048U)
++/* Stock LifInit sets PON_CONTROL bit 8 on the 10G EPON path */
++#define LIF_CTL_STOCK_10G		BIT(8)
++#define XPCSTX_TX_CTL_LASER_EN		BIT(14)
++#define XPCSTX_TX_CTL_READY		BIT(3)
+ 
+ /* EPON_TOP (+0x0000) */
+ #define EPON_TOP_SCRATCH		(EPON_TOP_OFF + 0x000U)
+@@ -558,7 +565,15 @@ static void epon_init_lif(struct bcm6856_pon_dev *pon, bool is_10g_asym)
+ 	 * LBE polarity. Optical output stays gated by WAN_TOP/GN28L97B until
+ 	 * laser_inhibit_mask == 0.
+ 	 */
+-	ctl = LIF_CTL_RXBITFLIP | LIF_CTL_PPSCLKRBC | LIF_CTL_LASEREN;
++	if (is_10g_asym) {
++		/*
++		 * Stock LifInit (10G EPON) keeps LASEREN and TXLASERON off at init and
++		 * sets PON_CONTROL bit 8; laser gating is armed only on TX enable.
++		 */
++		ctl = LIF_CTL_RXBITFLIP | LIF_CTL_PPSCLKRBC | LIF_CTL_STOCK_10G;
++	} else {
++		ctl = LIF_CTL_RXBITFLIP | LIF_CTL_PPSCLKRBC | LIF_CTL_LASEREN;
++	}
+ 	if (!pon->lbe_active_low)
+ 		ctl |= LIF_CTL_LASER_ACTHI;
+ 	writel(ctl, pon->epon_top + LIF_PON_CONTROL);
+@@ -650,6 +665,66 @@ static void epon_init_xif_xpcsrx(struct bcm6856_pon_dev *pon)
+ 	epon_xif_set_rx_fec(pon, true);
+ }
+ 
++/*
++ * Stock XifInit (10G EPON, MacMode=2, rate=3) XPCSTX bring-up:
++ * release XPCSTX reset, write TX_CONTROL=0x2, wait for ready (bit3),
++ * then TX_CONTROL=0x4263, TX_MAC_MODE=0x2, TX_LASER_TIME=0x190000.
++ */
++static void epon_init_xpcstx_10g(struct bcm6856_pon_dev *pon)
++{
++	u32 rst, val = 0;
++
++	rst = readl(pon->epon_top + EPON_TOP_RESET);
++	writel(rst | EPON_RST_XPCSTX_N, pon->epon_top + EPON_TOP_RESET);
++	msleep(20);
++
++	writel(0x00000002U, pon->epon_top + XPCSTX_TX_CONTROL);
++	if (readl_poll_timeout(pon->epon_top + XPCSTX_TX_CONTROL, val,
++			       val & XPCSTX_TX_CTL_READY, 1000, 100000))
++		dev_warn(pon->dev, "epon_init: XPCSTX ready poll timed out\n");
++
++	writel(0x00004263U, pon->epon_top + XPCSTX_TX_CONTROL);
++	writel(0x00000002U, pon->epon_top + XPCSTX_TX_MAC_MODE);
++	writel(0x00190000U, pon->epon_top + XPCSTX_TX_LASER_TIME);
++}
++
++/*
++ * Stock PonMgrSetLaserStatus (10G EPON) couples XPCSTX laser gating and LIF
++ * laser gate on TX state changes:
++ *   on:  XPCSTX_TX_CONTROL |= bit14, LIF_PON_CONTROL |= TXLASERON | LASEREN
++ *   off: LIF_PON_CONTROL &= ~LASEREN, XPCSTX_TX_CONTROL &= ~bit14
++ * No-op outside EPON_D10G or while XPCSTX is held in reset.
++ */
++void bcm6856_pon_epon_set_laser_gate(struct bcm6856_pon_dev *pon, bool enable)
++{
++	u32 xp, ctl;
++
++	if (!pon || !pon->epon_top || !pon->mac.mac_regs_safe ||
++	    pon->mac.hw_mode != BCM6856_PON_MODE_EPON_D10G)
++		return;
++
++	if (!epon_subblock_ready(pon, EPON_RST_XPCSTX_N))
++		return;
++
++	if (enable) {
++		xp = readl(pon->epon_top + XPCSTX_TX_CONTROL);
++		writel(xp | XPCSTX_TX_CTL_LASER_EN,
++		       pon->epon_top + XPCSTX_TX_CONTROL);
++
++		ctl = readl(pon->epon_top + LIF_PON_CONTROL);
++		ctl |= LIF_CTL_TXLASERON | LIF_CTL_LASEREN;
++		writel(ctl, pon->epon_top + LIF_PON_CONTROL);
++	} else {
++		ctl = readl(pon->epon_top + LIF_PON_CONTROL);
++		ctl &= ~LIF_CTL_LASEREN;
++		writel(ctl, pon->epon_top + LIF_PON_CONTROL);
++
++		xp = readl(pon->epon_top + XPCSTX_TX_CONTROL);
++		xp &= ~XPCSTX_TX_CTL_LASER_EN;
++		writel(xp, pon->epon_top + XPCSTX_TX_CONTROL);
++	}
++}
++
+ int bcm6856_pon_epon_init(struct bcm6856_pon_dev *pon,
+ 			  enum bcm6856_pon_mode mode)
+ {
+@@ -684,8 +759,10 @@ int bcm6856_pon_epon_init(struct bcm6856_pon_dev *pon,
+ 	epon_init_epn_mac(pon, is_10g_asym);
+ 	epon_init_lif(pon, is_10g_asym);
+ 
+-	if (is_10g_asym)
++	if (is_10g_asym) {
+ 		epon_init_xif_xpcsrx(pon);
++		epon_init_xpcstx_10g(pon);
++	}
+ 
+ 	for (i = 0; i < BCM6856_MAX_LLIDS; i++) {
+ 		pon->mac.llid_val[i] = 0;
+@@ -729,6 +806,7 @@ void bcm6856_pon_epon_stop(struct bcm6856_pon_dev *pon)
+ 		return;
+ 
+ 	if (epon_regs_safe(pon)) {
++		bcm6856_pon_epon_set_laser_gate(pon, false);
+ 		if (epon_subblock_ready(pon, EPON_RST_EPN_N)) {
+ 			writel(0U, pon->epon_top + EPN_ENABLE_GRANTS);
+ 			writel(0U, pon->epon_top + EPN_ENABLE_UPSTREAM);
+diff --git a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_serdes.c b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_serdes.c
+index f20b22c..f774e35 100644
+--- a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_serdes.c
++++ b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_serdes.c
+@@ -275,6 +275,8 @@ static void serdes_set_laser_oe_locked(struct bcm6856_pon_dev *pon, bool enable)
+ 		 *   1. Hand burst LBE control to PON MAC (FORCE_LBE = 0x0)
+ 		 *   2. Enable LBE output stage (MISC_3.laser_oe = 1)
+ 		 */
++		/* Arm XPCSTX/LIF laser gating before releasing LBE to the MAC */
++		bcm6856_pon_epon_set_laser_gate(pon, true);
+ 		writel(0U, pon->wan_top + WAN_TOP_FORCE_LBE_CTRL);
+ 		v |= WAN_MISC_3_LASER_OE;
+ 		writel(v, pon->wan_top + WAN_TOP_MISC_3);
+@@ -286,6 +288,8 @@ static void serdes_set_laser_oe_locked(struct bcm6856_pon_dev *pon, bool enable)
+ 		 * Note: NGPON_GBOX_TX_CTL.TXEN is intentionally left intact when in
+ 		 * XG-PON1 mode so NGPON TX MMIO remains clocked while laser stays OFF.
+ 		 */
++		/* Disarm LIF/XPCSTX laser gating before closing WAN_TOP OE */
++		bcm6856_pon_epon_set_laser_gate(pon, false);
+ 		v &= ~WAN_MISC_3_LASER_OE;
+ 		writel(v, pon->wan_top + WAN_TOP_MISC_3);
+ 		writel(force_off, pon->wan_top + WAN_TOP_FORCE_LBE_CTRL);

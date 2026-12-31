@@ -11,7 +11,7 @@ required = [
     "stable = 0;",
     "sleep(100);",
     "if (!no_laser && cfg.laser_tx_enable == '1' && en == '1')\n\t\ttdma_ready = wait_for_tdma_ready();",
-    "else if (current_mode == target_mode)",
+    "if (current_mode == target_mode)",
     "applied.mode_unchanged = true;",
     "let wr = false;\n\t\t\tif (tdma_ready)\n\t\t\t\twr = write_str(allow_path, '1');",
 ]
@@ -19,7 +19,8 @@ for marker in required:
     assert marker in text, marker
 assert text.count("write_str(allow_path, '1')") == 1
 assert "omci_reloaded && !no_laser && cfg.laser_tx_enable == '1' && en == '1')\n\t\tsleep(50)" not in text
-assert text.index("else if (current_mode == target_mode)") < text.index("write_sysfs_if_present('mode', target_mode)")
+assert "keep_synced_auto" not in text
+assert text.index("if (current_mode == target_mode)") < text.index("write_sysfs_if_present('mode', target_mode)")
 
 def model(states):
     stable = 0

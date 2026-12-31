@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Validate the receive-only Build-19 delta before starting the kernel build."""
+"""Validate our self-contained EPON RX/BBH delta on crysister Build-19 baseline."""
 
 import hashlib
 from pathlib import Path
@@ -8,7 +8,7 @@ import sys
 
 
 DRIVER = Path("target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_xrdp_main.c")
-BASE_SHA256 = "0331d05cc95379a8166c94579a43396904833029e635e58bfd84349d8c75bf04"
+BASE_SHA256 = "9fb26268986ca452e25a2c4bf562f9349cf06d16a2eb9d9d2b16c1ac6f48efd1"
 
 
 def require(ok, detail):
@@ -17,40 +17,54 @@ def require(ok, detail):
 
 
 def one(text, needle):
-    require(text.count(needle) == 1, f"expected one {needle!r}")
+    require(text.count(needle) == 1, f"expected one {needle!r}, got {text.count(needle)}")
     return text.index(needle)
 
 
 def main():
     baseline = Path(sys.argv[1]).read_text(encoding="utf-8")
     require(hashlib.sha256(baseline.encode()).hexdigest() == BASE_SHA256,
-            "Build-19 helper or XRDP baseline changed; review the patch first")
+            "XRDP baseline is not clean crysister 730fca72; do not apply QinShuaii scripts here")
     current = DRIVER.read_text(encoding="utf-8")
-    start = "int bcm6856_xrdp_pon_configure("
-    end = "EXPORT_SYMBOL_GPL(bcm6856_xrdp_pon_configure)"
-    left, right = one(current, start), one(current, end)
-    require(current[:left] == baseline[:one(baseline, start)], "unexpected change before RX config")
-    require(current[right:] == baseline[one(baseline, end):], "unexpected change after RX config")
-    code = current[left:right]
-    old = baseline[one(baseline, start):one(baseline, end)]
-    one(code, 'const bool tewa_ep10g = mode == BCM6856_XRDP_PON_EPON10G &&\n\t\tof_machine_is_compatible("tianyi,tewa-1108v");')
-    one(code, "const bool ordered_rx = xgpon || tewa_ep10g;")
-    one(code, "if (xgpon && tewa_cfe_viq13_idle(disp))")
-    one(code, "xgpon && excl_q == 13U ? 13U : 0U")
-    one(code, "u32 excl_q = 7U, wan_mask = BIT(6) | BIT(7);")
-    one(code, "writel_relaxed(ordered_rx ? 0x0003002dU")
-    require(code.count("if (ordered_rx)") == 5 and code.count("if (!ordered_rx)") == 1,
-            "ordered receive stages changed")
-    seq = [one(code, f"tewa_rx_sample_read(&samples[{i}]") for i in range(5)]
-    require(seq == sorted(seq), "unexpected RX stage order")
-    require(seq[1] < one(code, "(8U << 10) | 0x3ffU") < one(code, "(16U << 10) | 0x3ffU") < seq[2],
-            "normal/exclusive queue limits out of order")
-    require(seq[2] < one(code, "writel_relaxed(0x3U, rxw + BCM6856_BBH_RX_ENABLE)") < seq[3]
-            < one(code, "writel((v & ~BIT(7)) | wan_mask") < seq[4], "BBH must start before VIQ")
-    def protected(text):
-        return [line for line in text.splitlines() if any(k in line for k in ("TX_", "txw +", "LASER", "pon_tx_en"))]
-    require(protected(code) == protected(old), "unexpected change in TX code")
-    print("TEWA EPON10G RX: board/mode, limits, credit groups, VIQ13 isolation and ordering checked")
+
+    helper_anchor = "/* Read-only sampling of WAN queue credit/limit state"
+    fn_start = "int bcm6856_xrdp_pon_configure("
+    fn_end = "EXPORT_SYMBOL_GPL(bcm6856_xrdp_pon_configure)"
+    h_cur, e_cur = one(current, helper_anchor), one(current, fn_end)
+    f_base, e_base = one(baseline, fn_start), one(baseline, fn_end)
+    require(current[:h_cur] == baseline[:f_base], "unexpected change before EPON helpers")
+    require(current[e_cur:] == baseline[e_base:], "unexpected change after RX config function")
+
+    code = current[h_cur:e_cur]
+    old = baseline[f_base:e_base]
+    for needle in (
+        "const bool ordered_rx = xgpon || tewa_ep10g;",
+        "writel_relaxed(ordered_rx ? 0x0003002dU",
+        "writel_relaxed(tewa_wan_exclqcfg(is_epon, tewa_ep10g),",
+        "writel_relaxed(0x00002020U, rxw + BCM6856_BBH_RX_SDMACFG);",
+        "writel_relaxed(0x60600e40U, rxw + BCM6856_BBH_RX_MINPKT0);",
+        "writel_relaxed(0x00000000U, rxw + BCM6856_BBH_RX_MAXPKT1);",
+    ):
+        one(code, needle)
+    one(code, 'of_machine_is_compatible("tianyi,tewa-1108v")')
+
+    for banned in ("tewa_cfe_viq13_idle", "excl_q", "tewa_pon_pool_guard", "tewa_guard_layout",
+                   "keep_synced_auto", "PON_TX_CFG + 8U", "PON_TX_CFG + 12U"):
+        require(banned not in code, f"banned leftover {banned}")
+
+    lim6 = one(code, "(8U << 10) | 0x3ffU")
+    lim7 = one(code, "(16U << 10) | 0x3ffU")
+    crdt7 = one(code, "writel_relaxed(ordered_rx ? 0x0003002dU")
+    bbh_on = one(code, "writel_relaxed(0x3U, rxw + BCM6856_BBH_RX_ENABLE);")
+    viq_on = one(code, "writel((v & ~BIT(7)) | (BIT(6) | BIT(7)),")
+    rx_eng = code.rindex("bcm6856_rx_engine_update_locked(priv);")
+    require(lim6 < lim7 < crdt7 < bbh_on < viq_on < rx_eng, "EPON RX enable order changed")
+
+    def tx_writes(text):
+        return [l.strip() for l in text.splitlines()
+                if any(k in l for k in ("txw +", "LASER", "bcm6856_pon_tx_cfg_writeb_locked"))]
+    require(tx_writes(code) == tx_writes(old), "unexpected change in TX register writes")
+    print("TEWA EPON10G RX: clean crysister base, stock BBH values, no VIQ13/pool-guard, ordering and TX invariance checked")
 
 
 if __name__ == "__main__":

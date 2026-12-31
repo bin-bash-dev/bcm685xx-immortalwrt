@@ -24,13 +24,15 @@ def function(text, signature):
 
 
 main = checked("bcm6856_xrdp_main.c",
-               "6adaec72261460757dad029044653bfb27e69a8673fe83a9b7832ce0b54383fb")
+               "4e507495de86ec2aeb6d02d830d034dceaf670b8af29354449f8c206ad097959")
 debug = checked("bcm6856_debug.c",
-                "132ad8010878e86a0e9d47e7555407aea9d3518100b91e8d394f23f7b001152e")
+                "3487da8792f6e3b3e49adbcb5b0211aed8443b54be1e8516d16503281fa1bb1e")
 if main.count("writel_relaxed(tewa_wan_exclqcfg(is_epon, tewa_ep10g),") != 1:
     raise SystemExit("missing EPON selector")
 if main.count("if (!keep_slot6)") != 3 or main.count("keep_slot6 = tewa_sdma1_wan_in_slot6(") != 1:
     raise SystemExit("unexpected TEWA SDMA1 write guards")
+if "tewa_pon_pool_guard" in main or "tewa_guard_layout" in main:
+    raise SystemExit("pool guard must be removed")
 
 print(r"""
 #include <assert.h>
@@ -54,7 +56,7 @@ struct bcm6856_xrdp_priv {
 };
 static struct bcm6856_xrdp_priv *bcm6856_sysfs_priv;
 static bool tewa;
-static unsigned reloads, stops, reads;
+static unsigned reloads;
 static u32 avail, limit, size, viq, rx, running;
 static uint8_t regs[0x2800];
 static u32 bbh_credit, excl, tail6, in6, out6, out7;
@@ -100,16 +102,12 @@ static u32 readl(const void *p) {
     case 4 + BCM6856_DSPTCHR_QDES_HEAD(6) + 8: return in6;
     case 4 + BCM6856_DSPTCHR_QDES_HEAD(7) + 8: return 0;
     case 4 + BCM6856_DSPTCHR_QDES_HEAD(7) + 4: return out7;
-    case 4 + BCM6856_DSPTCHR_FLLDES_BUFAVAIL: ++reads; return avail;
+    case 4 + BCM6856_DSPTCHR_FLLDES_BUFAVAIL: return avail;
     case 4 + 0x4d0: return limit;
     case 4 + 0x4d4: return size;
     case 8: return running;
     default: abort();
     }
-}
-static void writel(u32 v, void *p) {
-    assert(p == (void *)(regs + BCM6856_BBH_RX_ENABLE) && v == 0 && reads == 2);
-    ++stops; rx = 0;
 }
 static int kstrtou32(const char *s, int base, u32 *v) {
     if (!strcmp(s, "invalid")) return -EINVAL;
@@ -119,8 +117,7 @@ static int bcm6856_xrdp_set_fastpath(bool enable) {
     ++reloads; return enable ? -EBUSY : 0;
 }
 """)
-for signature in ("static u32 tewa_wan_exclqcfg(", "static bool tewa_guard_layout(",
-                  "static void tewa_pon_pool_guard("):
+for signature in ("static u32 tewa_wan_exclqcfg(",):
     print(function(main, signature))
 print(function(main, "struct tewa_rx_sample {") + ";")
 print(function(main, "static bool tewa_keep_rx_credits("))
@@ -167,21 +164,7 @@ int main(void) {
     assert(tewa_wan_exclqcfg(false, false) == 0x00300003);
     assert(tewa_wan_exclqcfg(true, false) == 0x00010100);
     assert((tewa_wan_exclqcfg(true, true) ^ 0x00010100) == BIT(16));
-    assert(tewa_guard_layout(BCM6856_XRDP_PON_XGPON, 0x0d06, false));
-    assert(!tewa_guard_layout(BCM6856_XRDP_PON_XGPON, 0x0706, true));
-    assert(!tewa_guard_layout(OTHER, 0x0706, true));
-    viq = 0x0706; rx = 3; avail = 1116; limit = 877; size = 984;
-    tewa_pon_pool_guard(&p); assert(rx == 3 && !stops);
-    tewa = true; p.pon_tx_en = true;
-    tewa_pon_pool_guard(&p); assert(rx == 3 && !stops);
-    p.pon_tx_en = false; avail = 1009; size = 877;
-    tewa_pon_pool_guard(&p); assert(rx == 3 && !stops);
-    avail = 1116; size = 885;
-    tewa_pon_pool_guard(&p); assert(rx == 3 && !stops);
-    size = 984; reads = 0;
-    tewa_pon_pool_guard(&p); tewa_pon_pool_guard(&p);
-    assert(rx == 0 && stops == 1 && !p.hw_lock && !p.tx_lock);
-    bcm6856_sysfs_priv = &p; running = 1;
+    tewa = true; bcm6856_sysfs_priv = &p; running = 1;
 #define apply(s) offload_enabled_store(NULL, NULL, s, 1)
     assert(apply("invalid") == -EINVAL && !reloads);
     assert(apply("0") == 1 && !reloads);
@@ -195,7 +178,7 @@ int main(void) {
     assert(apply("1") == -EBUSY && reloads == 4);
     running = 1; tewa = false;
     assert(apply("1") == -EBUSY && reloads == 5 && !p.hw_lock);
-    puts("[OK] TEWA RX v5: pattern / pool guard / Runner idempotence / warm credit retention / SDMA1 slot6 / cumulative grants");
+    puts("[OK] TEWA RX: pattern / Runner idempotence / warm credit retention / SDMA1 slot6 / cumulative grants (pool guard removed)");
     return 0;
 }
 """)

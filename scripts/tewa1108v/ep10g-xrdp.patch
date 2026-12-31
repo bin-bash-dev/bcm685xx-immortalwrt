@@ -1,0 +1,247 @@
+diff --git a/target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_debug.c b/target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_debug.c
+index df923de..5e44de2 100644
+--- a/target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_debug.c
++++ b/target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_debug.c
+@@ -8,6 +8,7 @@
+ #include <linux/debugfs.h>
+ #include <linux/io.h>
+ #include <linux/kobject.h>
++#include <linux/of.h>
+ #include <linux/phy.h>
+ #include <linux/seq_file.h>
+ #include <linux/sysfs.h>
+@@ -640,14 +641,31 @@ static ssize_t offload_enabled_store(struct kobject *kobj,
+ 				     struct kobj_attribute *attr,
+ 				     const char *buf, size_t count)
+ {
++	struct bcm6856_xrdp_priv *priv = bcm6856_sysfs_priv;
++	bool unchanged;
+ 	u32 val;
+ 	int ret;
+ 
+-	if (!bcm6856_sysfs_priv)
++	if (!priv)
+ 		return -ENODEV;
+ 	ret = kstrtou32(buf, 0, &val);
+ 	if (ret)
+ 		return ret;
++
++	/* Reapplying UCI must not halt a running Core 0 and reset LAN rings.
++	 * Preserve handoff, real mode changes and explicit debugfs reloads.
++	 */
++	if (of_machine_is_compatible("tianyi,tewa-1108v")) {
++		spin_lock_bh(&priv->hw_lock);
++		unchanged = priv->fw_loaded && !priv->attached_running &&
++			    !READ_ONCE(priv->stopping) &&
++			    priv->rnr_offload_enabled == !!val &&
++			    (readl(priv->xrdp + BCM6856_XRDP_RNR_REGS +
++				   BCM6856_RNR_CFG_GLOBAL_CTRL) & BIT(0));
++		spin_unlock_bh(&priv->hw_lock);
++		if (unchanged)
++			return count;
++	}
+ 	ret = bcm6856_xrdp_set_fastpath(val != 0);
+ 	if (ret)
+ 		return ret;
+diff --git a/target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_xrdp_main.c b/target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_xrdp_main.c
+index 504531a..53c2e63 100644
+--- a/target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_xrdp_main.c
++++ b/target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_xrdp_main.c
+@@ -4207,8 +4207,78 @@ void bcm6856_xrdp_unregister_pon_ops(void)
+ }
+ EXPORT_SYMBOL_GPL(bcm6856_xrdp_unregister_pon_ops);
+ 
++/* Read-only sampling of WAN queue credit/limit state (never reads read-clear counters). */
++struct tewa_rx_sample {
++	u32 rx_en, vq_en, lim6, lim7, bbh_credit;
++};
++
++static void tewa_rx_sample_read(struct tewa_rx_sample *s,
++				void __iomem *disp, void __iomem *rxw)
++{
++	s->rx_en = readl(rxw + BCM6856_BBH_RX_ENABLE);
++	s->vq_en = readl(disp + BCM6856_DSPTCHR_VQ_EN);
++	s->lim6 = readl(disp + BCM6856_DSPTCHR_Q_LIMITS(6));
++	s->lim7 = readl(disp + BCM6856_DSPTCHR_Q_LIMITS(7));
++	s->bbh_credit = readl(rxw + BCM6856_BBH_RX_DBG_CREDITCNT);
++}
++
++static u32 tewa_wan_exclqcfg(bool is_epon, bool tewa_ep10g)
++{
++	if (!is_epon)
++		return 0x00300003U;
++	return tewa_ep10g ? 0x00000100U : 0x00010100U;
++}
++
++static bool tewa_keep_rx_credits(const struct tewa_rx_sample *s,
++				 void __iomem *disp, void __iomem *rxw)
++{
++	u32 q, head, avail, entered;
++
++	if (s->rx_en || (s->vq_en & (BIT(6) | BIT(7))) ||
++	    (s->lim6 & 0x000fffffU) != 0x23ffU || s->lim7 != 0x000043ffU ||
++	    s->bbh_credit != 16U ||
++	    readl(rxw + BCM6856_BBH_RX_MACMODE) != 3U ||
++	    readl(rxw + BCM6856_BBH_RX_DISPVIQ) != 0x0706U ||
++	    readl(rxw + BCM6856_BBH_RX_EXCLQCFG) != 0x0100U ||
++	    readl(disp + BCM6856_DSPTCHR_CRDT_CFG(6)) != 0x0002002dU ||
++	    readl(disp + BCM6856_DSPTCHR_CRDT_CFG(7)) != 0x0003002dU)
++		return false;
++
++	avail = readl(disp + BCM6856_DSPTCHR_FLLDES_BUFAVAIL);
++	if (!avail || avail >= 1024U || readl(disp + 0x4d4) > readl(disp + 0x4d0))
++		return false;
++
++	for (q = 6; q <= 7; q++) {
++		head = readl(disp + BCM6856_DSPTCHR_QDES_HEAD(q));
++		entered = readl(disp + BCM6856_DSPTCHR_QDES_HEAD(q) + 8);
++		if (!head || head != readl(disp + BCM6856_DSPTCHR_QDES_TAIL(q)) ||
++		    entered != readl(disp + BCM6856_DSPTCHR_QDES_HEAD(q) + 4))
++			return false;
++
++		/* LIM6[31:20] counts grants, not the remaining BBH balance.
++		 * After 507 frames: 523 granted - 507 consumed = 16 held.
++		 */
++		if (q == 6 && (s->lim6 >> 20) !=
++		    ((entered + s->bbh_credit) & 0xfffU))
++			return false;
++	}
++	return readl(rxw + BCM6856_BBH_RX_DBG_CREDITCNT) == s->bbh_credit;
++}
++
++static bool tewa_sdma1_wan_in_slot6(u32 src0, u32 src6, u32 wr0, u32 wr6)
++{
++	return src0 == 0x2e1fU && src6 == 0x2dU && wr0 == 5U && wr6 == 32U;
++}
++
+ int bcm6856_xrdp_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable)
+ {
++	const bool xgpon = mode == BCM6856_XRDP_PON_XGPON;
++	const bool tewa_ep10g = mode == BCM6856_XRDP_PON_EPON10G &&
++		of_machine_is_compatible("tianyi,tewa-1108v");
++	const bool ordered_rx = xgpon || tewa_ep10g;
++	struct tewa_rx_sample pre_rx = {};
++	bool keep_credits = false, keep_slot6 = false;
++	u32 src0 = 0, src6 = 0, wr0 = 0, wr6 = 0;
+ 	struct bcm6856_xrdp_priv *priv;
+ 	struct bcm6856_port *pon_port;
+ 	void __iomem *rxw, *txw, *txl, *dma1, *sdma1, *disp;
+@@ -4279,7 +4349,16 @@ int bcm6856_xrdp_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable)
+ 	/* 1. Disable BBH_RX_WAN and pulse soft resets on WAN blocks ONLY */
+ 	writel_relaxed(0U, rxw + BCM6856_BBH_RX_ENABLE);
+ 	wmb();
+-	writel_relaxed(0x000000ffU, rxw + BCM6856_BBH_RX_RXRSTRST);
++	if (ordered_rx) {
++		v = readl(disp + BCM6856_DSPTCHR_VQ_EN);
++		if (v & (BIT(6) | BIT(7)))
++			writel(v & ~(BIT(6) | BIT(7)), disp + BCM6856_DSPTCHR_VQ_EN);
++		tewa_rx_sample_read(&pre_rx, disp, rxw);
++	}
++	if (tewa_ep10g && !priv->pon_tx_en)
++		keep_credits = tewa_keep_rx_credits(&pre_rx, disp, rxw);
++	if (!keep_credits)
++		writel_relaxed(0x000000ffU, rxw + BCM6856_BBH_RX_RXRSTRST);
+ 	writel_relaxed(0x00007fffU, txw + BCM6856_BBH_TX_TXRSTCMD);
+ 	writel_relaxed(0x0000ffffU, dma1 + BCM6856_DMA_PTRRST);
+ 	writel_relaxed(0x0000ffffU, sdma1 + BCM6856_DMA_PTRRST);
+@@ -4300,11 +4379,21 @@ int bcm6856_xrdp_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable)
+ 	writel_relaxed((1U << 8) | 1U, dma1 + BCM6856_DMA_WEIGHT(0));
+ 	writel_relaxed(0x10U, dma1 + BCM6856_DMA_MAX_OTF);
+ 
+-	writel_relaxed(32U, sdma1 + BCM6856_DMA_NUM_OF_WRITES(0));
++	if (tewa_ep10g) {
++		src0 = readl(sdma1 + BCM6856_DMA_PERIPH_SOURCE(0));
++		src6 = readl(sdma1 + BCM6856_DMA_PERIPH_SOURCE(6));
++		wr0 = readl(sdma1 + BCM6856_DMA_NUM_OF_WRITES(0));
++		wr6 = readl(sdma1 + BCM6856_DMA_NUM_OF_WRITES(6));
++		keep_slot6 = tewa_sdma1_wan_in_slot6(src0, src6, wr0, wr6);
++	}
++	if (!keep_slot6)
++		writel_relaxed(32U, sdma1 + BCM6856_DMA_NUM_OF_WRITES(0));
+ 	writel_relaxed(30U, sdma1 + BCM6856_DMA_NUM_OF_READS(0));
+-	writel_relaxed((6U << 8) | 8U, sdma1 + BCM6856_DMA_U_THRESH(0));
++	if (!keep_slot6)
++		writel_relaxed((6U << 8) | 8U, sdma1 + BCM6856_DMA_U_THRESH(0));
+ 	writel_relaxed((8U << 4) | 4U, sdma1 + BCM6856_DMA_PRI(0));
+-	writel_relaxed(0x2e2dU, sdma1 + BCM6856_DMA_PERIPH_SOURCE(0));
++	if (!keep_slot6)
++		writel_relaxed(0x2e2dU, sdma1 + BCM6856_DMA_PERIPH_SOURCE(0));
+ 	writel_relaxed((1U << 8) | 1U, sdma1 + BCM6856_DMA_WEIGHT(0));
+ 	writel_relaxed(0x08U, sdma1 + BCM6856_DMA_MAX_OTF);
+ 
+@@ -4431,7 +4520,7 @@ int bcm6856_xrdp_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable)
+ 	 * before data_path_init_fiber enables PLOAM_EN (BIT0),
+ 	 * USER_PRIORITY3_EN (BIT1) and DISABLE_NORMAL_CHECK (BIT21).
+ 	 */
+-	writel_relaxed(is_epon ? 0x00010100U : 0x00300003U,
++	writel_relaxed(tewa_wan_exclqcfg(is_epon, tewa_ep10g),
+ 		       rxw + BCM6856_BBH_RX_EXCLQCFG);
+ 	writel_relaxed(0U, rxw + BCM6856_BBH_RX_SDMAADDR);
+ 	/* Stock _data_path_init ch6 SDMA entry {0x00,0x20,0x16} -> SDMACFG=0x2020 */
+@@ -4504,13 +4593,24 @@ int bcm6856_xrdp_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable)
+ 			 "DSPTCHR VIQ 6/7 FLL head empty (qdes6=0x%x qdes7=0x%x fll_avail=%u)\n",
+ 			 qdes6, qdes7,
+ 			 readl_relaxed(disp + BCM6856_DSPTCHR_FLLDES_BUFAVAIL));
+-	writel_relaxed((128U << 10) | 16U, disp + BCM6856_DSPTCHR_Q_LIMITS(6));
+-	writel_relaxed((32U << 10) | 8U, disp + BCM6856_DSPTCHR_Q_LIMITS(7));
++	if (ordered_rx) {
++		/* [31:20] granted credits, [19:10] guaranteed limit, [9:0] common limit. */
++		v = readl(disp + BCM6856_DSPTCHR_Q_LIMITS(6));
++		writel((v & 0xfff00000U) | (8U << 10) | 0x3ffU,
++		       disp + BCM6856_DSPTCHR_Q_LIMITS(6));
++		v = readl(disp + BCM6856_DSPTCHR_Q_LIMITS(7));
++		writel((v & 0xfff00000U) | (16U << 10) | 0x3ffU,
++		       disp + BCM6856_DSPTCHR_Q_LIMITS(7));
++	} else {
++		writel_relaxed((128U << 10) | 16U, disp + BCM6856_DSPTCHR_Q_LIMITS(6));
++		writel_relaxed((32U << 10) | 8U, disp + BCM6856_DSPTCHR_Q_LIMITS(7));
++	}
+ 	writel_relaxed(cohr0, disp + BCM6856_DSPTCHR_Q_COHRENCY(6));
+ 	writel_relaxed(cohr0, disp + BCM6856_DSPTCHR_Q_COHRENCY(7));
+ 	writel_relaxed((crdt0 & 0xffff0000U) | 0x2dU,
+ 		       disp + BCM6856_DSPTCHR_CRDT_CFG(6));
+-	writel_relaxed((crdt0 & 0xffff0000U) | 0x2dU,
++	/* Channel 6: normal credit group 2, exclusive group 3. */
++	writel_relaxed(ordered_rx ? 0x0003002dU : ((crdt0 & 0xffff0000U) | 0x2dU),
+ 		       disp + BCM6856_DSPTCHR_CRDT_CFG(7));
+ 	v = readl_relaxed(disp + BCM6856_DSPTCHR_Q_DEST);
+ 	writel_relaxed(v & ~(BIT(6) | BIT(7)), disp + BCM6856_DSPTCHR_Q_DEST);
+@@ -4529,8 +4629,10 @@ int bcm6856_xrdp_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable)
+ 		writel_relaxed(v | BIT(6) | BIT(7),
+ 			       disp + BCM6856_DSPTCHR_MASK_NON_DLY_Q);
+ 	wmb();
+-	v = readl_relaxed(disp + BCM6856_DSPTCHR_VQ_EN);
+-	writel_relaxed(v | BIT(6) | BIT(7), disp + BCM6856_DSPTCHR_VQ_EN);
++	if (!ordered_rx) {
++		v = readl_relaxed(disp + BCM6856_DSPTCHR_VQ_EN);
++		writel_relaxed(v | BIT(6) | BIT(7), disp + BCM6856_DSPTCHR_VQ_EN);
++	}
+ 
+ 	/* 6. Populate Core 0 RX_FLOW_TABLE[0..255] -> virtual_port=6 (pon0) */
+ 	for (i = 0; i < BCM6856_PON_MAX_FLOWS; i++) {
+@@ -4586,14 +4688,24 @@ int bcm6856_xrdp_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable)
+ 				       priv->tx_c1_mem + BCM6856_C1_PON_CFG + i);
+ 	}
+ 
+-	/* 8. Enable BBH_RX_WAN last */
++	/* 8. Ordered modes enable BBH RX before releasing the WAN queues. */
+ 	wmb();
+ 	writel_relaxed(0x3U, rxw + BCM6856_BBH_RX_ENABLE);
+ 	wmb();
++	if (ordered_rx) {
++		v = readl(disp + BCM6856_DSPTCHR_VQ_EN);
++		writel((v & ~BIT(7)) | (BIT(6) | BIT(7)),
++		       disp + BCM6856_DSPTCHR_VQ_EN);
++	}
+ 
+ 	spin_unlock(&priv->tx_lock);
+ 	spin_unlock_bh(&priv->hw_lock);
+ 
++	if (tewa_ep10g)
++		dev_info(priv->dev,
++			 "TEWA EPON10G RX: ordered VIQ6/7, keep idle credits=%u slot6=%u src=%04x/%04x wr=%u/%u\n",
++			 keep_credits ? 1U : 0U, keep_slot6 ? 1U : 0U,
++			 src0, src6, wr0, wr6);
+ 	bcm6856_rx_engine_update_locked(priv);
+ 	mutex_unlock(&priv->state_lock);
+ 	mutex_unlock(&bcm6856_offload_lock);

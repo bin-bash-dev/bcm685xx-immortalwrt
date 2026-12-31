@@ -1,0 +1,91 @@
+diff --git a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_ngpon.c b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_ngpon.c
+index b258d7f..22fe2b3 100644
+--- a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_ngpon.c
++++ b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_ngpon.c
+@@ -1086,13 +1086,13 @@ static int ngpon_hw_init(struct bcm6856_pon_dev *pon)
+ 	writel(0xffffffffU, pon->ngpon + NGPON_TX_INT_ISR1);
+ 
+ 	/* 2. RX framing & PSync configuration (XG-PON1 10G DS / 2.5G US) */
+-	writel(NGPON_RX_RCVRCFG_MODE_XGPON, pon->ngpon + NGPON_RX_RCVRCFG);
++	writel(NGPON_RX_RCVRCFG_MODE_XGPON | NGPON_RX_RCVRCFG_TMF_EN, pon->ngpon + NGPON_RX_RCVRCFG);
+ 	writel(NGPON_RX_SYNC_CFG_DEFAULT, pon->ngpon + NGPON_RX_SYNC_CFG);
+ 	writel(NGPON_RX_PROP_SYNC_CFG_INIT, pon->ngpon + NGPON_RX_PROP_SYNC_CFG);
+ 	writel(NGPON_RX_PSYNC_MS_VAL, pon->ngpon + NGPON_RX_PSYNC_MS);
+ 	writel(NGPON_RX_PSYNC_LS_VAL, pon->ngpon + NGPON_RX_PSYNC_LS);
+ 	writel(NGPON_RX_FRAME_LEN_10G, pon->ngpon + NGPON_RX_FRAME_LEN);
+-	writel(0x0000ffffU, pon->ngpon + NGPON_RX_PROP_IDLE_PORTID);
++	/* Stock ngponstack.ko leaves PROP_IDLE_PORTID at hardware reset default */
+ 	writel(0x0000003fU, pon->ngpon + NGPON_RX_TOD_CONG_THR);
+ 
+ 	/* 3. Clear Alloc-IDs, XGEM flows, burst profiles, PLOAMs, AES keys */
+@@ -1104,7 +1104,8 @@ static int ngpon_hw_init(struct bcm6856_pon_dev *pon)
+ 
+ 	for (i = 0; i < 256U; i++)
+ 		writel(0x0000ffffU, pon->ngpon + NGPON_RX_FLOW(i));
+-	writel(0xffffU, pon->ngpon + NGPON_RX_LAST_FLOW);
++	/* Stock ngpon_link_reset() writes NGPON_RX_ASSIGN_LAST_FLOW = 0xDA62 */
++	writel(0xda62U, pon->ngpon + NGPON_RX_LAST_FLOW);
+ 
+ 	for (i = 0; i < 4U; i++)
+ 		writel(0U, pon->ngpon + NGPON_TX_PROF_CTRL(i));
+@@ -1173,13 +1174,19 @@ static int ngpon_hw_init(struct bcm6856_pon_dev *pon)
+ 		memzero_explicit(dflt_k2, sizeof(dflt_k2));
+ 	}
+ 
+-	/* 6. Enable broadcast PLOAM filters: 0x3FF (XG-PON1) & 0x3FE (Combo) */
+-	writel(0U, pon->ngpon + NGPON_RX_PLOAM_TRFC(0));
+-	writel(0U, pon->ngpon + NGPON_RX_PLOAM_TRFC(1));
+-	writel(NGPON_RX_PLOAM_FILT_EN | 0x3ffU,
+-	       pon->ngpon + NGPON_RX_PLOAM_BCST);
+-	writel(NGPON_RX_PLOAM_FILT_EN | 0x3feU,
+-	       pon->ngpon + NGPON_RX_PLP2_BCST(0));
++	/*
++	 * 6. Enable broadcast PLOAM filters matching stock ngponstack.ko
++	 *    (sm_o1_1_ds_frame_sync_event / ngpon_link_activate / ngpon_link_reset):
++	 *      PLOAM_TRFC(0) (+0x90) = 0x400 (ONU-ID 0x000, FILT_EN=1)
++	 *      PLOAM_TRFC(1) (+0x94) = 0x7FE (ONU-ID 0x3FE, FILT_EN=1)
++	 *      PLOAM_BCST    (+0x98) = 0x7FF (ONU-ID 0x3FF, FILT_EN=1)
++	 *      PLOAM_GENCFG  (+0x9c) = 1 (PLOAM_FILT_EN)
++	 *    PLP2_BCST(0..1) (+0xa8/+0xac) are NG-PON2-only; keep cleared.
++	 */
++	writel(NGPON_RX_PLOAM_FILT_EN, pon->ngpon + NGPON_RX_PLOAM_TRFC(0));
++	writel(NGPON_RX_PLOAM_FILT_EN | 0x3feU, pon->ngpon + NGPON_RX_PLOAM_TRFC(1));
++	writel(NGPON_RX_PLOAM_FILT_EN | 0x3ffU, pon->ngpon + NGPON_RX_PLOAM_BCST);
++	writel(0U, pon->ngpon + NGPON_RX_PLP2_BCST(0));
+ 	writel(0U, pon->ngpon + NGPON_RX_PLP2_BCST(1));
+ 	writel(NGPON_RX_PLOAM_GLOBAL_EN, pon->ngpon + NGPON_RX_PLOAM_GENCFG);
+ 
+@@ -1221,7 +1228,7 @@ static int ngpon_hw_init(struct bcm6856_pon_dev *pon)
+ 	writel(NGPON_TX_IRQ1_SAFE_MASK, pon->ngpon + NGPON_TX_INT_IER1);
+ 
+ 	/* Passive RX only; TX stays strictly muted until Burst_Profile / O3! */
+-	writel(NGPON_RX_RCVRCFG_MODE_XGPON | NGPON_RX_RCVRCFG_RX_EN,
++	writel(NGPON_RX_RCVRCFG_MODE_XGPON | NGPON_RX_RCVRCFG_TMF_EN | NGPON_RX_RCVRCFG_RX_EN,
+ 	       pon->ngpon + NGPON_RX_RCVRCFG);
+ 
+ 	pon->mac.hw_active = true;
+@@ -2229,8 +2236,8 @@ void bcm6856_pon_ngpon_enter_o7_locked(struct bcm6856_pon_dev *pon)
+ 		writel(0U, pon->ngpon + NGPON_RX_TRFC_ALLOCID_EN1);
+ 		writel(0U, pon->ngpon + NGPON_RX_TRFC_ALLOCID_EN2);
+ 		writel(0U, pon->ngpon + NGPON_RX_RNGNG_ALLOCID_EN);
+-		writel(0U, pon->ngpon + NGPON_RX_PLOAM_TRFC(0));
+-		writel(0U, pon->ngpon + NGPON_RX_PLOAM_TRFC(1));
++		writel(NGPON_RX_PLOAM_FILT_EN, pon->ngpon + NGPON_RX_PLOAM_TRFC(0));
++		writel(NGPON_RX_PLOAM_FILT_EN | 0x3feU, pon->ngpon + NGPON_RX_PLOAM_TRFC(1));
+ 		writel(0U, pon->ngpon + NGPON_TX_PLM_CFG(0));
+ 		writel(0U, pon->ngpon + NGPON_TX_PLM_CFG(1));
+ 		writel(0U, pon->ngpon + NGPON_TX_PLM_CFG(2));
+@@ -2256,11 +2263,10 @@ void bcm6856_pon_ngpon_enter_o7_locked(struct bcm6856_pon_dev *pon)
+ 		/* Keep broadcast PLOAM filters & passive RX strictly active */
+ 		writel(NGPON_RX_PLOAM_FILT_EN | 0x3ffU,
+ 		       pon->ngpon + NGPON_RX_PLOAM_BCST);
+-		writel(NGPON_RX_PLOAM_FILT_EN | 0x3feU,
+-		       pon->ngpon + NGPON_RX_PLP2_BCST(0));
++		writel(0U, pon->ngpon + NGPON_RX_PLP2_BCST(0));
+ 		writel(NGPON_RX_PLOAM_GLOBAL_EN,
+ 		       pon->ngpon + NGPON_RX_PLOAM_GENCFG);
+-		writel(NGPON_RX_RCVRCFG_MODE_XGPON | NGPON_RX_RCVRCFG_RX_EN,
++		writel(NGPON_RX_RCVRCFG_MODE_XGPON | NGPON_RX_RCVRCFG_TMF_EN | NGPON_RX_RCVRCFG_RX_EN,
+ 		       pon->ngpon + NGPON_RX_RCVRCFG);
+ 	} else if (gpon_regs_safe(pon)) {
+ 		gpon_set_tx_enable(pon, false, false);

@@ -1,0 +1,74 @@
+diff --git a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_bob.c b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_bob.c
+index 6548856..07855e8 100644
+--- a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_bob.c
++++ b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_bob.c
+@@ -574,26 +574,39 @@ int bcm6856_pon_bob_poll_ddm(struct bcm6856_pon_dev *pon)
+ 
+ 	bob->soft_tx_disable = !!(bob->status_reg & GN28L97B_STATUS_SOFT_TX_DIS);
+ 	bob->tx_fault = !!(bob->status_reg & GN28L97B_STATUS_TX_FAULT);
+-	bob->rx_los_i2c = !!(bob->status_reg & GN28L97B_STATUS_RX_LOS);
++	bob->rx_los_i2c = true;
+ 
+-	/* Read page 0x80[0x80..0x8F] for rogue latch status/inhibit */
++	/* Read page 0x80[0x80..0x8F] for rogue latch and [0xA6] for live RX_LOS */
+ 	bob->p80_valid = false;
+ 	if (!bob_i2c_write_u8(pon, GN28L97B_REG_PAGE_SEL, 0x80) &&
+ 	    !bob_i2c_read(pon, 0x80, p80, sizeof(p80))) {
++		u8 p80_a6 = 0x01U;
++
+ 		memcpy(bob->p80_raw, p80, sizeof(p80));
+ 		bob->p80_ctrl_reg = p80[GN28L97B_P80_REG_CTRL - 0x80];
+ 		bob->p80_status_reg = p80[GN28L97B_P80_REG_STATUS - 0x80];
+ 		bob->rogue_latch_inhibit = !!(bob->p80_ctrl_reg & GN28L97B_P80_ROGUE_INHIBIT);
++		if (!bob_i2c_read_u8(pon, 0xa6, &p80_a6)) {
++			/* Semtech GN28L97B live RX_LOS: Page 0x80[0xA6] (0x00=lit, 0x01=dark) */
++			bob->rx_los_i2c = !!(p80_a6 & 0x01U);
++		} else {
++			bob->rx_los_i2c = !!(bob->status_reg & GN28L97B_STATUS_RX_LOS);
++		}
+ 		bob->p80_valid = true;
++	} else {
++		bob->rx_los_i2c = !!(bob->status_reg & GN28L97B_STATUS_RX_LOS);
+ 	}
+ 	(void)bob_i2c_write_u8(pon, GN28L97B_REG_PAGE_SEL, 0x00);
+ 
+ 	/*
+-	 * Combined LOS: dark fiber if GPIO 8 == 1 OR rx_power == 0 OR I2C RX_LOS == 1.
+-	 * Rogue ONU: detect unexpected continuous laser burst / TX while unarmed,
+-	 * OR hardware GN28L97B Page 0x80 fault/rogue latch when armed.
++	 * Combined LOS: trust Semtech GN28L97B Page 0x80[0xA6] live RX_LOS and
++	 * DDM rx_power (LoWarn = 0.5 uW / -33 dBm). On TEWA-1108V, GPIO 8 reads
++	 * HIGH (1) while actively receiving 1577 nm light with Page 0x80[0xA6]=0,
++	 * so fall back to los_gpio when Page 0x80 I2C read is unavailable.
+ 	 */
+-	bob->los = bob->los_gpio || (bob->rx_power_0p1uw == 0) || bob->rx_los_i2c;
++	bob->los = !bob->present || bob->rx_los_i2c ||
++		   (bob->rx_power_0p1uw < 5U) ||
++		   (!bob->p80_valid && bob->los_gpio);
+ 
+ 	bob->rogue_onu = false;
+ 	if (!pon->laser_tx_allow &&
+@@ -707,7 +720,8 @@ int bcm6856_pon_bob_check_interlocks(struct bcm6856_pon_dev *pon,
+ 		if (!reason)
+ 			reason = "critical_alarm";
+ 	}
+-	if (pon->bob.los || pon->bob.los_gpio || pon->bob.rx_power_0p1uw == 0) {
++	if (pon->bob.los || (!pon->bob.p80_valid && pon->bob.los_gpio) ||
++	    pon->bob.rx_power_0p1uw < 5U) {
+ 		hw_mask |= PON_LASER_INH_NO_RX_TDMA;
+ 		if (!reason)
+ 			reason = "los_dark_fiber";
+diff --git a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_serdes.c b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_serdes.c
+index 58dc814..f20b22c 100644
+--- a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_serdes.c
++++ b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_serdes.c
+@@ -1609,7 +1609,8 @@ void bcm6856_pon_serdes_auto_probe_step(struct bcm6856_pon_dev *pon)
+ 		return;
+ 
+ 	/* ONLY probe when optical carrier is genuinely present */
+-	if (pon->bob.los || pon->bob.los_gpio || pon->bob.rx_power_0p1uw == 0)
++	if (pon->bob.los || (!pon->bob.p80_valid && pon->bob.los_gpio) ||
++	    pon->bob.rx_power_0p1uw < 5U)
+ 		return;
+ 
+ 	if (pon->serdes.auto_probe_next_jiffies &&
