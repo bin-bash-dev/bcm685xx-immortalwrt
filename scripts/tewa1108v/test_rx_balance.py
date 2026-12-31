@@ -24,7 +24,7 @@ def function(text, signature):
 
 
 main = checked("bcm6856_xrdp_main.c",
-               "407f9af76fd0534b46d43e40604e67c0ead352993d77e800ca89f106f962d204")
+               "076003cd013e9c927481f5680ba6b72323ad4a874c87b7f543218b79051127bb")
 debug = checked("bcm6856_debug.c",
                 "132ad8010878e86a0e9d47e7555407aea9d3518100b91e8d394f23f7b001152e")
 if main.count("writel_relaxed(tewa_wan_exclqcfg(is_epon, tewa_ep10g),") != 1:
@@ -55,6 +55,13 @@ static bool tewa;
 static unsigned reloads, stops, reads;
 static u32 avail, limit, size, viq, rx, running;
 static uint8_t regs[0x2800];
+static u32 bbh_credit, excl, tail6, out7;
+#define BCM6856_BBH_RX_MACMODE 0x60
+#define BCM6856_BBH_RX_EXCLQCFG 0x18
+#define BCM6856_BBH_RX_DBG_CREDITCNT 0x234
+#define BCM6856_DSPTCHR_CRDT_CFG(q) (0x0400 + (q) * 4)
+#define BCM6856_DSPTCHR_QDES_HEAD(q) (0x2000 + (q) * 0x20)
+#define BCM6856_DSPTCHR_QDES_TAIL(q) (0x200c + (q) * 0x20)
 #define __iomem
 #define BCM6856_BBH_RX_DISPVIQ 0x04
 #define BCM6856_BBH_RX_ENABLE 0x3c
@@ -78,6 +85,19 @@ static u32 readl(const void *p) {
     switch (a) {
     case BCM6856_BBH_RX_DISPVIQ: return viq;
     case BCM6856_BBH_RX_ENABLE: return rx;
+    case BCM6856_BBH_RX_MACMODE: return 3;
+    case BCM6856_BBH_RX_EXCLQCFG: return excl;
+    case BCM6856_BBH_RX_DBG_CREDITCNT: return bbh_credit;
+    case 4 + BCM6856_DSPTCHR_CRDT_CFG(6): return 0x2002d;
+    case 4 + BCM6856_DSPTCHR_CRDT_CFG(7): return 0x3002d;
+    case 4 + BCM6856_DSPTCHR_QDES_HEAD(6): return 6;
+    case 4 + BCM6856_DSPTCHR_QDES_TAIL(6): return tail6;
+    case 4 + BCM6856_DSPTCHR_QDES_HEAD(7):
+    case 4 + BCM6856_DSPTCHR_QDES_TAIL(7): return 7;
+    case 4 + BCM6856_DSPTCHR_QDES_HEAD(6) + 4:
+    case 4 + BCM6856_DSPTCHR_QDES_HEAD(6) + 8:
+    case 4 + BCM6856_DSPTCHR_QDES_HEAD(7) + 8: return 0;
+    case 4 + BCM6856_DSPTCHR_QDES_HEAD(7) + 4: return out7;
     case 4 + BCM6856_DSPTCHR_FLLDES_BUFAVAIL: ++reads; return avail;
     case 4 + 0x4d0: return limit;
     case 4 + 0x4d4: return size;
@@ -100,9 +120,33 @@ static int bcm6856_xrdp_set_fastpath(bool enable) {
 for signature in ("static u32 tewa_wan_exclqcfg(", "static bool tewa_guard_layout(",
                   "static void tewa_pon_pool_guard("):
     print(function(main, signature))
+print(function(main, "struct tewa_rx_sample {") + ";")
+print(function(main, "static bool tewa_keep_rx_credits("))
 print(function(debug, "static ssize_t offload_enabled_store("))
 print(r"""
+static void warm_test(void) {
+    struct tewa_rx_sample s = { .lim6 = 0x010023ff, .lim7 = 0x43ff,
+                                .bbh_credit = 16, .vq_en = 0x5f3f };
+#define keep() tewa_keep_rx_credits(&s, regs + 4, regs)
+    avail = 1009; size = limit = 877; viq = 0x0706; excl = 0x0100;
+    bbh_credit = 16; tail6 = 6;
+    assert(keep());
+    s.rx_en = 3; assert(!keep()); s.rx_en = 0;
+    s.vq_en |= BIT(6); assert(!keep()); s.vq_en &= ~BIT(6);
+    s.bbh_credit = 0; assert(!keep()); s.bbh_credit = 16;
+    s.lim6 = 0x23ff; assert(!keep()); s.lim6 |= 16 << 20;
+    viq = 0x0d06; assert(!keep()); viq = 0x0706;
+    excl = 0x10100; assert(!keep()); excl = 0x0100;
+    avail = 1116; assert(!keep()); avail = 1009;
+    size = 984; assert(!keep()); size = limit;
+    tail6 = 7; assert(!keep()); tail6 = 6;
+    out7 = 1; assert(!keep()); out7 = 0;
+    bbh_credit = 15; assert(!keep()); bbh_credit = 16;
+    assert(keep());
+#undef keep
+}
 int main(void) {
+    warm_test();
     struct bcm6856_xrdp_priv p = { .xrdp = regs, .pon_configured = true,
         .pon_mode = BCM6856_XRDP_PON_EPON10G, .fw_loaded = true };
     assert(tewa_wan_exclqcfg(false, false) == 0x00300003);
@@ -136,7 +180,7 @@ int main(void) {
     assert(apply("1") == -EBUSY && reloads == 4);
     running = 1; tewa = false;
     assert(apply("1") == -EBUSY && reloads == 5 && !p.hw_lock);
-    puts("[OK] TEWA RX v2: pattern / pool guard / Runner idempotence");
+    puts("[OK] TEWA RX v3: pattern / pool guard / Runner idempotence / warm credit retention");
     return 0;
 }
 """)

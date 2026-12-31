@@ -40,7 +40,68 @@
  	    !(readl(rxw + BCM6856_BBH_RX_ENABLE) & 3U))
  		goto out;
  
-@@ -4555,7 +4575,7 @@
+@@ -4291,6 +4311,40 @@
+ 	s->bbh_credit = readl(rxw + BCM6856_BBH_RX_DBG_CREDITCNT);
+ }
+ 
++/* A second mode apply can arrive after VIQ6 has already issued its 16
++ * initial credits. A BBH-only reset loses them while the dispatcher still
++ * counts them. Preserve only a matched, disabled, empty RX pair. Never
++ * synthesize credits or reset the shared LAN dispatcher.
++ */
++static bool tewa_keep_rx_credits(const struct tewa_rx_sample *s,
++				 void __iomem *disp, void __iomem *rxw)
++{
++	u32 q, head, avail;
++
++	if (s->rx_en || (s->vq_en & (BIT(6) | BIT(7))) ||
++	    s->lim6 != 0x010023ffU || s->lim7 != 0x000043ffU ||
++	    s->bbh_credit != 16U ||
++	    readl(rxw + BCM6856_BBH_RX_MACMODE) != 3U ||
++	    readl(rxw + BCM6856_BBH_RX_DISPVIQ) != 0x0706U ||
++	    readl(rxw + BCM6856_BBH_RX_EXCLQCFG) != 0x0100U ||
++	    readl(disp + BCM6856_DSPTCHR_CRDT_CFG(6)) != 0x0002002dU ||
++	    readl(disp + BCM6856_DSPTCHR_CRDT_CFG(7)) != 0x0003002dU)
++		return false;
++
++	avail = readl(disp + BCM6856_DSPTCHR_FLLDES_BUFAVAIL);
++	if (!avail || avail >= 1024U || readl(disp + 0x4d4) > readl(disp + 0x4d0))
++		return false;
++
++	for (q = 6; q <= 7; q++) {
++		head = readl(disp + BCM6856_DSPTCHR_QDES_HEAD(q));
++		if (!head || head != readl(disp + BCM6856_DSPTCHR_QDES_TAIL(q)) ||
++		    readl(disp + BCM6856_DSPTCHR_QDES_HEAD(q) + 4) !=
++		    readl(disp + BCM6856_DSPTCHR_QDES_HEAD(q) + 8))
++			return false;
++	}
++	return readl(rxw + BCM6856_BBH_RX_DBG_CREDITCNT) == s->bbh_credit;
++}
++
+ int bcm6856_xrdp_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable)
+ {
+ 	const bool xgpon = mode == BCM6856_XRDP_PON_XGPON;
+@@ -4299,6 +4353,7 @@
+ 	const bool ordered_rx = xgpon || tewa_ep10g;
+ 	u32 excl_q = 7U, wan_mask = BIT(6) | BIT(7);
+ 	struct tewa_rx_sample samples[5] = {};
++	bool keep_credits = false;
+ 	struct bcm6856_xrdp_priv *priv;
+ 	struct bcm6856_port *pon_port;
+ 	void __iomem *rxw, *txw, *txl, *dma1, *sdma1, *disp;
+@@ -4397,7 +4452,10 @@
+ 			writel(v & ~(BIT(6) | BIT(7)), disp + BCM6856_DSPTCHR_VQ_EN);
+ 		tewa_rx_sample_read(&samples[0], disp, rxw);
+ 	}
+-	writel_relaxed(0x000000ffU, rxw + BCM6856_BBH_RX_RXRSTRST);
++	if (tewa_ep10g && !priv->pon_tx_en)
++		keep_credits = tewa_keep_rx_credits(&samples[0], disp, rxw);
++	if (!keep_credits)
++		writel_relaxed(0x000000ffU, rxw + BCM6856_BBH_RX_RXRSTRST);
+ 	writel_relaxed(0x00007fffU, txw + BCM6856_BBH_TX_TXRSTCMD);
+ 	writel_relaxed(0x0000ffffU, dma1 + BCM6856_DMA_PTRRST);
+ 	writel_relaxed(0x0000ffffU, sdma1 + BCM6856_DMA_PTRRST);
+@@ -4555,7 +4613,7 @@
  	 * before data_path_init_fiber enables PLOAM_EN (BIT0),
  	 * USER_PRIORITY3_EN (BIT1) and DISABLE_NORMAL_CHECK (BIT21).
  	 */
@@ -49,12 +110,13 @@
  		       rxw + BCM6856_BBH_RX_EXCLQCFG);
  	writel_relaxed(0U, rxw + BCM6856_BBH_RX_SDMAADDR);
  	/* Stock _data_path_init ch6 SDMA entry {0x00,0x20,0x16} -> SDMACFG=0x2020 */
-@@ -4746,7 +4766,7 @@
+@@ -4746,7 +4804,8 @@
  	spin_unlock_bh(&priv->hw_lock);
  
  	if (tewa_ep10g)
 -		dev_info(priv->dev, "TEWA EPON10G RX v1: ordered VIQ6/7, split credits\n");
-+		dev_info(priv->dev, "TEWA EPON10G RX v2: VIQ6 ingress and completion, pool guard\n");
++		dev_info(priv->dev, "TEWA EPON10G RX v3: VIQ6, keep idle credits=%u\n",
++			 keep_credits ? 1U : 0U);
  	if (ordered_rx) {
  		static const char * const phase[] = {
  			"pre-reset", "post-reset", "post-limits", "rx-on", "viq-on"
