@@ -40,7 +40,7 @@
  	    !(readl(rxw + BCM6856_BBH_RX_ENABLE) & 3U))
  		goto out;
  
-@@ -4291,6 +4311,40 @@
+@@ -4291,6 +4311,49 @@
  	s->bbh_credit = readl(rxw + BCM6856_BBH_RX_DBG_CREDITCNT);
  }
  
@@ -78,18 +78,28 @@
 +	return readl(rxw + BCM6856_BBH_RX_DBG_CREDITCNT) == s->bbh_credit;
 +}
 +
++/* The TEWA boot table can already route WAN RX (0x2d) to SDMA1[6].
++ * Do not assign a second channel to that source or move its FIFO base
++ * by changing the allocation of slot 0. TX settings are independent.
++ */
++static bool tewa_sdma1_wan_in_slot6(u32 src0, u32 src6, u32 wr0, u32 wr6)
++{
++	return src0 == 0x2e1fU && src6 == 0x2dU && wr0 == 5U && wr6 == 32U;
++}
++
  int bcm6856_xrdp_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable)
  {
  	const bool xgpon = mode == BCM6856_XRDP_PON_XGPON;
-@@ -4299,6 +4353,7 @@
+@@ -4299,6 +4362,8 @@
  	const bool ordered_rx = xgpon || tewa_ep10g;
  	u32 excl_q = 7U, wan_mask = BIT(6) | BIT(7);
  	struct tewa_rx_sample samples[5] = {};
-+	bool keep_credits = false;
++	bool keep_credits = false, keep_slot6 = false;
++	u32 src0 = 0, src6 = 0, wr0 = 0, wr6 = 0;
  	struct bcm6856_xrdp_priv *priv;
  	struct bcm6856_port *pon_port;
  	void __iomem *rxw, *txw, *txl, *dma1, *sdma1, *disp;
-@@ -4397,7 +4452,10 @@
+@@ -4397,7 +4462,10 @@
  			writel(v & ~(BIT(6) | BIT(7)), disp + BCM6856_DSPTCHR_VQ_EN);
  		tewa_rx_sample_read(&samples[0], disp, rxw);
  	}
@@ -101,7 +111,32 @@
  	writel_relaxed(0x00007fffU, txw + BCM6856_BBH_TX_TXRSTCMD);
  	writel_relaxed(0x0000ffffU, dma1 + BCM6856_DMA_PTRRST);
  	writel_relaxed(0x0000ffffU, sdma1 + BCM6856_DMA_PTRRST);
-@@ -4555,7 +4613,7 @@
+@@ -4420,11 +4488,21 @@
+ 	writel_relaxed((1U << 8) | 1U, dma1 + BCM6856_DMA_WEIGHT(0));
+ 	writel_relaxed(0x10U, dma1 + BCM6856_DMA_MAX_OTF);
+ 
+-	writel_relaxed(32U, sdma1 + BCM6856_DMA_NUM_OF_WRITES(0));
++	if (tewa_ep10g) {
++		src0 = readl(sdma1 + BCM6856_DMA_PERIPH_SOURCE(0));
++		src6 = readl(sdma1 + BCM6856_DMA_PERIPH_SOURCE(6));
++		wr0 = readl(sdma1 + BCM6856_DMA_NUM_OF_WRITES(0));
++		wr6 = readl(sdma1 + BCM6856_DMA_NUM_OF_WRITES(6));
++		keep_slot6 = tewa_sdma1_wan_in_slot6(src0, src6, wr0, wr6);
++	}
++	if (!keep_slot6)
++		writel_relaxed(32U, sdma1 + BCM6856_DMA_NUM_OF_WRITES(0));
+ 	writel_relaxed(30U, sdma1 + BCM6856_DMA_NUM_OF_READS(0));
+-	writel_relaxed((6U << 8) | 8U, sdma1 + BCM6856_DMA_U_THRESH(0));
++	if (!keep_slot6)
++		writel_relaxed((6U << 8) | 8U, sdma1 + BCM6856_DMA_U_THRESH(0));
+ 	writel_relaxed((8U << 4) | 4U, sdma1 + BCM6856_DMA_PRI(0));
+-	writel_relaxed(0x2e2dU, sdma1 + BCM6856_DMA_PERIPH_SOURCE(0));
++	if (!keep_slot6)
++		writel_relaxed(0x2e2dU, sdma1 + BCM6856_DMA_PERIPH_SOURCE(0));
+ 	writel_relaxed((1U << 8) | 1U, sdma1 + BCM6856_DMA_WEIGHT(0));
+ 	writel_relaxed(0x08U, sdma1 + BCM6856_DMA_MAX_OTF);
+ 
+@@ -4555,7 +4633,7 @@
  	 * before data_path_init_fiber enables PLOAM_EN (BIT0),
  	 * USER_PRIORITY3_EN (BIT1) and DISABLE_NORMAL_CHECK (BIT21).
  	 */
@@ -110,13 +145,15 @@
  		       rxw + BCM6856_BBH_RX_EXCLQCFG);
  	writel_relaxed(0U, rxw + BCM6856_BBH_RX_SDMAADDR);
  	/* Stock _data_path_init ch6 SDMA entry {0x00,0x20,0x16} -> SDMACFG=0x2020 */
-@@ -4746,7 +4804,8 @@
+@@ -4746,7 +4824,10 @@
  	spin_unlock_bh(&priv->hw_lock);
  
  	if (tewa_ep10g)
 -		dev_info(priv->dev, "TEWA EPON10G RX v1: ordered VIQ6/7, split credits\n");
-+		dev_info(priv->dev, "TEWA EPON10G RX v3: VIQ6, keep idle credits=%u\n",
-+			 keep_credits ? 1U : 0U);
++		dev_info(priv->dev,
++			 "TEWA EPON10G RX v4: VIQ6, keep idle credits=%u slot6=%u src=%04x/%04x wr=%u/%u\n",
++			 keep_credits ? 1U : 0U, keep_slot6 ? 1U : 0U,
++			 src0, src6, wr0, wr6);
  	if (ordered_rx) {
  		static const char * const phase[] = {
  			"pre-reset", "post-reset", "post-limits", "rx-on", "viq-on"

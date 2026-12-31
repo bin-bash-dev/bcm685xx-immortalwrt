@@ -24,11 +24,13 @@ def function(text, signature):
 
 
 main = checked("bcm6856_xrdp_main.c",
-               "076003cd013e9c927481f5680ba6b72323ad4a874c87b7f543218b79051127bb")
+               "10bc84d569b17c3c84174955530506d8c811c151575b8fe85fdafed20abc7ef7")
 debug = checked("bcm6856_debug.c",
                 "132ad8010878e86a0e9d47e7555407aea9d3518100b91e8d394f23f7b001152e")
 if main.count("writel_relaxed(tewa_wan_exclqcfg(is_epon, tewa_ep10g),") != 1:
     raise SystemExit("missing EPON selector")
+if main.count("if (!keep_slot6)") != 3 or main.count("keep_slot6 = tewa_sdma1_wan_in_slot6(") != 1:
+    raise SystemExit("unexpected TEWA SDMA1 write guards")
 
 print(r"""
 #include <assert.h>
@@ -122,6 +124,7 @@ for signature in ("static u32 tewa_wan_exclqcfg(", "static bool tewa_guard_layou
     print(function(main, signature))
 print(function(main, "struct tewa_rx_sample {") + ";")
 print(function(main, "static bool tewa_keep_rx_credits("))
+print(function(main, "static bool tewa_sdma1_wan_in_slot6("))
 print(function(debug, "static ssize_t offload_enabled_store("))
 print(r"""
 static void warm_test(void) {
@@ -147,6 +150,11 @@ static void warm_test(void) {
 }
 int main(void) {
     warm_test();
+    assert(tewa_sdma1_wan_in_slot6(0x2e1f, 0x2d, 5, 32));
+    assert(!tewa_sdma1_wan_in_slot6(0x2e2d, 0x2d, 5, 32));
+    assert(!tewa_sdma1_wan_in_slot6(0x2e1f, 0, 5, 32));
+    assert(!tewa_sdma1_wan_in_slot6(0x2e1f, 0x2d, 32, 32));
+    assert(!tewa_sdma1_wan_in_slot6(0x2e1f, 0x2d, 5, 0));
     struct bcm6856_xrdp_priv p = { .xrdp = regs, .pon_configured = true,
         .pon_mode = BCM6856_XRDP_PON_EPON10G, .fw_loaded = true };
     assert(tewa_wan_exclqcfg(false, false) == 0x00300003);
@@ -180,7 +188,7 @@ int main(void) {
     assert(apply("1") == -EBUSY && reloads == 4);
     running = 1; tewa = false;
     assert(apply("1") == -EBUSY && reloads == 5 && !p.hw_lock);
-    puts("[OK] TEWA RX v3: pattern / pool guard / Runner idempotence / warm credit retention");
+    puts("[OK] TEWA RX v4: pattern / pool guard / Runner idempotence / warm credit retention / SDMA1 slot6");
     return 0;
 }
 """)
