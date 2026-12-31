@@ -39,7 +39,7 @@
  	writel_relaxed(0U, rxw + BCM6856_BBH_RX_SDMAADDR);
  	writel_relaxed(0x00002020U, rxw + BCM6856_BBH_RX_SDMACFG);
  	writel_relaxed(0x40400e40U, rxw + BCM6856_BBH_RX_MINPKT0);
-@@ -4655,98 +4663,152 @@
+@@ -4655,98 +4663,165 @@
  	 *   bits[9:0]   = q_max_limit (0x3a1 = 929)
  	 *   bits[19:10] = q_min_limit (VIQ 6 = 16, VIQ 13 = 4, matching GLB_POOL_GUARANTEED=0x93)
  	 */
@@ -162,6 +162,19 @@
 +		writel_relaxed(0x0003002dU, disp + BCM6856_DSPTCHR_CRDT_CFG(7));
 +		v = readl_relaxed(disp + BCM6856_DSPTCHR_Q_DEST);
 +		writel_relaxed(v & ~(BIT(6) | BIT(7)), disp + BCM6856_DSPTCHR_Q_DEST);
++		/* Keep VIQ6 & VIQ7 present in DSPTCHR scheduling masks so tasks are dispatched! */
++		for (i = 0; i < 8U; i++) {
++			v = readl_relaxed(disp + BCM6856_DSPTCHR_MASK_MSK_Q(i));
++			if (v & 0x3fU)
++				writel_relaxed(v | BIT(6) | BIT(7),
++					       disp + BCM6856_DSPTCHR_MASK_MSK_Q(i));
++		}
++		v = readl_relaxed(disp + BCM6856_DSPTCHR_MASK_DLY_Q);
++		if (v & 0x3fU)
++			writel_relaxed(v | BIT(6) | BIT(7), disp + BCM6856_DSPTCHR_MASK_DLY_Q);
++		v = readl_relaxed(disp + BCM6856_DSPTCHR_MASK_NON_DLY_Q);
++		if (v & 0x3fU)
++			writel_relaxed(v | BIT(6) | BIT(7), disp + BCM6856_DSPTCHR_MASK_NON_DLY_Q);
 +		v = readl_relaxed(disp + BCM6856_DSPTCHR_VQ_EN);
 +		writel_relaxed((v & ~BIT(13)) | BIT(6) | BIT(7),
 +			       disp + BCM6856_DSPTCHR_VQ_EN);
@@ -279,7 +292,7 @@
  
  	/* 6. Populate Core 0 RX_FLOW_TABLE[0..255] -> virtual_port=6 (pon0) */
  	for (i = 0; i < BCM6856_PON_MAX_FLOWS; i++) {
-@@ -4806,6 +4868,13 @@
+@@ -4806,6 +4881,13 @@
  	wmb();
  	writel_relaxed(0x3U, rxw + BCM6856_BBH_RX_ENABLE);
  	wmb();
@@ -288,7 +301,7 @@
 +		writel_relaxed((v & ~BIT(13)) | BIT(6) | BIT(7),
 +			       disp + BCM6856_DSPTCHR_VQ_EN);
 +		wmb();
-+		dev_info(priv->dev, "TEWA EPON10G XRDP: VIQ6/7 verified queue config active (EXCLQCFG=0x100)\n");
++		dev_info(priv->dev, "TEWA EPON10G XRDP: VIQ6/7 v2 queue+mask config active (EXCLQCFG=0x100)\n");
 +	}
  
  	spin_unlock(&priv->tx_lock);

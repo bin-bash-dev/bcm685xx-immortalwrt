@@ -216,7 +216,7 @@ jobs:
           vmlinux=(openwrt/build_dir/target-*/linux-*/vmlinux)
           test "${#vmlinux[@]}" -gt 0
           for vm in "${vmlinux[@]}"; do
-            grep -aFq 'TEWA EPON10G XRDP: VIQ6/7 verified queue config active' "$vm"
+            grep -aFq 'TEWA EPON10G XRDP: VIQ6/7 v2 queue+mask config active' "$vm"
           done
           userspace=(openwrt/build_dir/target-*/root-*/usr/share/ucode/bcm6856/pon.uc)
           test "${#userspace[@]}" -gt 0

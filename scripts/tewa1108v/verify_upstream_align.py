@@ -32,8 +32,9 @@ def main():
                                 capture_output=True, text=True, check=True).stdout.split()
     assert changed_xr == [f'{xr_dir}/bcm6856_xrdp_main.c'], f'unexpected XRDP changes: {changed_xr}'
     xrdp = read(f'{xr_dir}/bcm6856_xrdp_main.c')
-    assert 'TEWA EPON10G XRDP: VIQ6/7 verified queue config active' in xrdp
+    assert 'TEWA EPON10G XRDP: VIQ6/7 v2 queue+mask config active' in xrdp
     assert '(v & 0xfff00000U) | (8U << 10) | 0x3ffU' in xrdp
+    assert 'BCM6856_DSPTCHR_MASK_MSK_Q(i)' in xrdp
 
     # Feed: kernel drivers, src, Runner microcode 100% upstream; ONLY pon.uc patched.
     feed = 'feeds/bcm685xx'
