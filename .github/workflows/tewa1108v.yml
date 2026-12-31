@@ -17,14 +17,26 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     env:
+      BUILD19_BASE: 730fca725e99a8c70c2bbdf0a473c35cf9fd4cf6
       BCM_FEED: b6fef76eda49ae7d3be26ab4fe7ebeaa57f9b522
       BUILDER: 33bdd81fbda8a3716ab327c61cf5fb9199db91a6
       CCACHE_MAXSIZE: 2G
       CCACHE_COMPILERCHECK: content
     steps:
-      - name: Checkout this fork
+      - name: Checkout the RX fixes from this fork
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          path: overlay
+          sparse-checkout: scripts/tewa1108v
+          persist-credentials: false
+
+      # The Build-19 helper targets the original XRDP entry points and UBI layout.
+      # Keep the source and the fork overlay independently reproducible.
+      - name: Checkout the verified Build-19-compatible ImmortalWrt tree
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: crysister/bcm685xx-immortalwrt
+          ref: ${{ env.BUILD19_BASE }}
           path: openwrt
           persist-credentials: false
 
@@ -52,6 +64,15 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git -C builder rev-parse HEAD)" = "$BUILDER"
+          test "$(git -C overlay rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C openwrt rev-parse HEAD)" = "$BUILD19_BASE"
+          test ! -e openwrt/scripts/tewa1108v
+          mkdir openwrt/scripts/tewa1108v
+          cp overlay/scripts/tewa1108v/*.{patch,py} openwrt/scripts/tewa1108v/
+          # Use the fork revision for the image label; profiles.json keeps the source commit.
+          test ! -e openwrt/version
+          printf 'r0-%s\n' "${GITHUB_SHA:0:7}" > openwrt/version
+          (cd openwrt && test "$(./scripts/getver.sh)" = "r0-${GITHUB_SHA:0:7}")
           cd openwrt
           sed "s|^src-git bcm685xx .*|src-git bcm685xx https://github.com/crysister/bcm685xx-packages.git^${BCM_FEED}|" feeds.conf.default > feeds.conf
           ./scripts/feeds update -a
@@ -128,7 +149,10 @@ jobs:
             if test -f "$file"; then cp "$file" "$GITHUB_WORKSPACE/dist/"; fi
           done
           cd "$GITHUB_WORKSPACE/dist"
-          printf 'firmware=%s\nbuilder=%s\nfeed=%s\n' "$GITHUB_SHA" "$BUILDER" "$BCM_FEED" > revisions.txt
+          test "$(cat version.buildinfo)" = "r0-${GITHUB_SHA:0:7}"
+          jq -e --arg base "$BUILD19_BASE" '.git_commit == $base' profiles.json >/dev/null
+          printf 'firmware=%s\nsource=%s\nbuilder=%s\nfeed=%s\n' \
+            "$GITHUB_SHA" "$BUILD19_BASE" "$BUILDER" "$BCM_FEED" > revisions.txt
           sha256sum * > SHA256SUMS
           sha256sum -c SHA256SUMS
           cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
