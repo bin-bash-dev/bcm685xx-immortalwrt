@@ -24,7 +24,7 @@ def function(text, signature):
 
 
 main = checked("bcm6856_xrdp_main.c",
-               "10bc84d569b17c3c84174955530506d8c811c151575b8fe85fdafed20abc7ef7")
+               "6adaec72261460757dad029044653bfb27e69a8673fe83a9b7832ce0b54383fb")
 debug = checked("bcm6856_debug.c",
                 "132ad8010878e86a0e9d47e7555407aea9d3518100b91e8d394f23f7b001152e")
 if main.count("writel_relaxed(tewa_wan_exclqcfg(is_epon, tewa_ep10g),") != 1:
@@ -57,7 +57,7 @@ static bool tewa;
 static unsigned reloads, stops, reads;
 static u32 avail, limit, size, viq, rx, running;
 static uint8_t regs[0x2800];
-static u32 bbh_credit, excl, tail6, out7;
+static u32 bbh_credit, excl, tail6, in6, out6, out7;
 #define BCM6856_BBH_RX_MACMODE 0x60
 #define BCM6856_BBH_RX_EXCLQCFG 0x18
 #define BCM6856_BBH_RX_DBG_CREDITCNT 0x234
@@ -96,8 +96,8 @@ static u32 readl(const void *p) {
     case 4 + BCM6856_DSPTCHR_QDES_TAIL(6): return tail6;
     case 4 + BCM6856_DSPTCHR_QDES_HEAD(7):
     case 4 + BCM6856_DSPTCHR_QDES_TAIL(7): return 7;
-    case 4 + BCM6856_DSPTCHR_QDES_HEAD(6) + 4:
-    case 4 + BCM6856_DSPTCHR_QDES_HEAD(6) + 8:
+    case 4 + BCM6856_DSPTCHR_QDES_HEAD(6) + 4: return out6;
+    case 4 + BCM6856_DSPTCHR_QDES_HEAD(6) + 8: return in6;
     case 4 + BCM6856_DSPTCHR_QDES_HEAD(7) + 8: return 0;
     case 4 + BCM6856_DSPTCHR_QDES_HEAD(7) + 4: return out7;
     case 4 + BCM6856_DSPTCHR_FLLDES_BUFAVAIL: ++reads; return avail;
@@ -146,6 +146,13 @@ static void warm_test(void) {
     out7 = 1; assert(!keep()); out7 = 0;
     bbh_credit = 15; assert(!keep()); bbh_credit = 16;
     assert(keep());
+    in6 = out6 = 507; s.lim6 = 0x20b023ff; assert(keep());
+    out6 = 506; assert(!keep()); out6 = 507;
+    s.lim6 = 0x20a023ff; assert(!keep());
+    s.lim6 = 0x20b023fe; assert(!keep());
+    in6 = out6 = 4090; s.lim6 = 0x00a023ff; assert(keep());
+    in6 = out6 = 4096; s.lim6 = 0x010023ff; assert(keep());
+    in6 = out6 = 0;
 #undef keep
 }
 int main(void) {
@@ -188,7 +195,7 @@ int main(void) {
     assert(apply("1") == -EBUSY && reloads == 4);
     running = 1; tewa = false;
     assert(apply("1") == -EBUSY && reloads == 5 && !p.hw_lock);
-    puts("[OK] TEWA RX v4: pattern / pool guard / Runner idempotence / warm credit retention / SDMA1 slot6");
+    puts("[OK] TEWA RX v5: pattern / pool guard / Runner idempotence / warm credit retention / SDMA1 slot6 / cumulative grants");
     return 0;
 }
 """)
