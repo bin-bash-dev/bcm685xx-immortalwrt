@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Verify pure-crysister upstream drivers/DTS/XRDP/microcode are unmodified and
-the ONLY feed change is our single ucode TDMA-apply patch."""
+"""Verify pure-crysister upstream drivers/DTS/microcode and only approved patches."""
 
 import subprocess
 from pathlib import Path
@@ -25,9 +24,18 @@ def main():
         assert tok in dts, f'DTS missing {tok}'
     git_clean('.', [dts_path, 'target/linux/bcmbca/image/Makefile',
                     'target/linux/bcmbca/base-files/lib/upgrade',
-                    'target/linux/bcmbca/base-files/lib/preinit/79_ubi_rootfs_data',
-                    'target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp'])
+                    'target/linux/bcmbca/base-files/lib/preinit/79_ubi_rootfs_data'])
 
+    # XRDP: ONLY bcm6856_xrdp_main.c modified by our TEWA EPON10G VIQ6/7 queue patch.
+    xr_dir = 'target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp'
+    changed_xr = subprocess.run(['git', 'diff', '--name-only', 'HEAD', '--', xr_dir],
+                                capture_output=True, text=True, check=True).stdout.split()
+    assert changed_xr == [f'{xr_dir}/bcm6856_xrdp_main.c'], f'unexpected XRDP changes: {changed_xr}'
+    xrdp = read(f'{xr_dir}/bcm6856_xrdp_main.c')
+    assert 'TEWA EPON10G XRDP: VIQ6/7 verified queue config active' in xrdp
+    assert '(v & 0xfff00000U) | (8U << 10) | 0x3ffU' in xrdp
+
+    # Feed: kernel drivers, src, Runner microcode 100% upstream; ONLY pon.uc patched.
     feed = 'feeds/bcm685xx'
     git_clean(feed, [
         'bcm6856-pon/kmod',
@@ -35,15 +43,12 @@ def main():
         'bcm6856-pon/Makefile',
         'bcm6856-rnr-offload',
     ])
-
-    # Across the ENTIRE feed repo, the ONLY tracked modification must be pon.uc.
     changed = subprocess.run(['git', '-C', feed, 'diff', '--name-only', 'HEAD'],
                              capture_output=True, text=True, check=True).stdout.split()
     assert changed == ['bcm6856-pon/files/usr/share/ucode/bcm6856/pon.uc'], \
-        f'expected only pon.uc modified in feed, got: {changed}'
+        f'unexpected feed changes: {changed}'
 
     main_c = read(f'{feed}/bcm6856-pon/kmod/bcm6856_pon_main.c')
-    # Guard for BCM68580-only 0x80170000 MMIO (fixes sync external abort on BCM68560).
     assert 'pon->soc->soc_id == BCM685XX_PON_SOC_6858' in main_c
     assert 'pon->soc->soc_id != BCM685XX_PON_SOC_6858' in main_c
     assert 'lbe_active_low=' in main_c and 'los_gpio_is_sd=' in main_c and 'i2c_rx_los_is_sd=' in main_c
@@ -54,7 +59,7 @@ def main():
     uc = read(f'{feed}/bcm6856-pon/files/usr/share/ucode/bcm6856/pon.uc')
     assert 'keep_synced_auto' not in uc and '--boot-sync' not in uc
 
-    print('[OK] 100% pure crysister kernel drivers, XRDP, DTS & microcode; only ucode TDMA patch applied')
+    print('[OK] Upstream kernel PON stack & microcode pure; only XRDP EPON10G queue fix and TDMA ucode patch present')
 
 
 if __name__ == '__main__':

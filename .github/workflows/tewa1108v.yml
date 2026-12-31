@@ -73,6 +73,8 @@ jobs:
         working-directory: openwrt
         run: |
           set -euo pipefail
+          git apply -p1 --check --whitespace=error scripts/tewa1108v/ep10g-xrdp-viq67.patch
+          git apply -p1 --whitespace=error scripts/tewa1108v/ep10g-xrdp-viq67.patch
           for p in tdma-apply.patch; do
             git -C feeds/bcm685xx apply -p3 --check --whitespace=error "$PWD/scripts/tewa1108v/$p"
             git -C feeds/bcm685xx apply -p3 --whitespace=error "$PWD/scripts/tewa1108v/$p"
@@ -209,6 +211,13 @@ jobs:
             grep -aFq 'i2c_rx_los_is_sd=' "$mod"
           done
           sha256sum "${modules[@]}"
+          # Anti-stale kernel image guard: our TEWA EPON10G VIQ6/7 queue patch log string must
+          # be present in the compiled vmlinux (prevents restored stale build_dir kernel).
+          vmlinux=(openwrt/build_dir/target-*/linux-*/vmlinux)
+          test "${#vmlinux[@]}" -gt 0
+          for vm in "${vmlinux[@]}"; do
+            grep -aFq 'TEWA EPON10G XRDP: VIQ6/7 verified queue config active' "$vm"
+          done
           userspace=(openwrt/build_dir/target-*/root-*/usr/share/ucode/bcm6856/pon.uc)
           test "${#userspace[@]}" -gt 0
           uc_src=openwrt/feeds/bcm685xx/bcm6856-pon/files/usr/share/ucode/bcm6856/pon.uc
