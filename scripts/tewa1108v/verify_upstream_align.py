@@ -65,6 +65,11 @@ def main():
     assert 'slot_tq = 42U + sync_t + 66U;' in epon
     assert '(((get_random_u32() % slots) * slot_tq) & 0x0fffU) : 0U;' in epon
     assert 'pon->mac.local_mpcp_tq = readl(pon->epon_top + XIF_MPCP_TIME);' in epon
+    assert '#define LIF_FEC_INIT_IDLE\t\t(LIF_OFF + 0x09cU)' in epon
+    assert 'writel((on_total << 16) | (off_tq | 0x80U),' in epon
+    assert 'writel(on_total, pon->epon_top + LIF_FEC_INIT_IDLE);' in epon
+    assert 'writel(on_total + 4U, pon->epon_top + LIF_SEC_UP_MPCP_OFF);' in epon
+    assert 'TEWA EPON LIF idle timing: burst_on=%u off_idle=0x%08x mpcp_off=%u' in epon
 
     rnr_dir = f'{feed}/bcm6856-rnr-offload/runner'
     for asm_name, markers in (

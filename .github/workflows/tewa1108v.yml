@@ -219,6 +219,7 @@ jobs:
             grep -aFq 'los_gpio_is_sd=' "$mod"
             grep -aFq 'i2c_rx_los_is_sd=' "$mod"
             grep -aFq 'TEWA EPON10G ASYM discovery: immediate REGISTER_REQ, live MPCP timestamp, full-window slot offset' "$mod"
+            grep -aFq 'TEWA EPON LIF idle timing: burst_on=' "$mod"
           done
           sha256sum "${modules[@]}"
           # Anti-stale kernel image guard: our TEWA EPON10G VIQ6/7 queue patch log string must

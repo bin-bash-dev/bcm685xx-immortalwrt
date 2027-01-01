@@ -1,8 +1,82 @@
-diff --git a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_epon.c b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_epon.c
-index 90f605b..c48a544 100644
---- a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_epon.c
-+++ b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_epon.c
-@@ -1456,10 +1456,49 @@ void bcm6856_pon_epon_rx_frame(struct bcm6856_pon_dev *pon,
+diff --git a/bcm6856-pon/kmod/bcm6856_pon_epon.c b/bcm6856-pon/kmod/bcm6856_pon_epon.c
+index 90f605b..48a2206 100644
+--- a/bcm6856-pon/kmod/bcm6856_pon_epon.c
++++ b/bcm6856-pon/kmod/bcm6856_pon_epon.c
+@@ -194,6 +194,7 @@ static inline u32 epon_rst_xpcsrx_bit(const struct bcm6856_pon_dev *pon)
+ #define LIF_MPCP_TIME			(LIF_OFF + 0x08cU)
+ #define LIF_LASER_ON_DELTA		(LIF_OFF + 0x094U)
+ #define LIF_LASER_OFF_IDLE		(LIF_OFF + 0x098U)
++#define LIF_FEC_INIT_IDLE		(LIF_OFF + 0x09cU)
+ #define LIF_SEC_UP_MPCP_OFF		(LIF_OFF + 0x0b4U)
+ #define LIF_FEC_PER_LLID		(LIF_OFF + 0x0b8U)
+ #define LIF_RX_LINE_CODE_ERR		(LIF_OFF + 0x0bcU)
+@@ -566,12 +567,27 @@ static void epon_set_idle_overhead(struct bcm6856_pon_dev *pon, u16 sync_tq,
+ 	u32 ovr = (on_total + off_tq + (epon_is_10g_sym(pon) ? 2U : 0U) +
+ 		   fec_pad) & 0xffffU;
+ 
+-	if (epon_is_10g_sym(pon) &&
++	if (pon->mac.hw_mode == BCM6856_PON_MODE_EPON_D10G &&
+ 	    epon_subblock_ready(pon, epon_rst_xif_bit(pon))) {
+ 		writel(on_total,
+ 		       pon->epon_top + (is_non_disc ? XIF_GNT_OVERHEAD :
+ 						      XIF_DISCOVER_OVERHEAD));
+ 	}
++	/* Stock PonMgrSetIdleTime calls XifSet*IdleTime and LifSetIdleTime
++	 * for every EPON rate, including 10G/1G asymmetric.  These LIF values
++	 * are not fixed 32/36: pack burst_on (= laser_on + sync_tq) into
++	 * LASER_OFF_IDLE's upper half, write burst_on to FEC_INIT_IDLE, and
++	 * write burst_on + 4 to SEC_UP_MPCP_OFF. */
++	if (epon_subblock_ready(pon, EPON_RST_LIF_N)) {
++		writel((on_total << 16) | (off_tq | 0x80U),
++		       pon->epon_top + LIF_LASER_OFF_IDLE);
++		writel(on_total, pon->epon_top + LIF_FEC_INIT_IDLE);
++		writel(on_total + 4U, pon->epon_top + LIF_SEC_UP_MPCP_OFF);
++		dev_info_once(pon->dev,
++			      "TEWA EPON LIF idle timing: burst_on=%u off_idle=0x%08x mpcp_off=%u\n",
++			      on_total, (on_total << 16) | (off_tq | 0x80U),
++			      on_total + 4U);
++	}
+ 
+ 	if (epon_subblock_ready(pon, EPON_RST_EPN_N)) {
+ 		writel((up_ts << 16) | up_ts,
+@@ -931,12 +947,6 @@ static void epon_init_lif(struct bcm6856_pon_dev *pon, bool is_10g_asym)
+ 	       pon->epon_top + LIF_FEC_CONTROL);
+ 	writel(0U, pon->epon_top + LIF_FEC_PER_LLID);
+ 
+-	/* Laser burst on/off timing defaults (32 TQ = 512 ns) */
+-	writel(32U, pon->epon_top + LIF_LASER_ON_DELTA);
+-	writel((32U << 16) | (32U | 0x80U),
+-	       pon->epon_top + LIF_LASER_OFF_IDLE);
+-	writel(36U, pon->epon_top + LIF_SEC_UP_MPCP_OFF);
+-
+ 	/* Release security sub-block resets; never encrypt MPCP/OAM */
+ 	writel(LIF_SEC_UPRSTN_PRE | LIF_SEC_DNRSTN_PRE |
+ 	       LIF_SEC_DIS_MPCP_ENC | LIF_SEC_DIS_OAM_ENC | (6U << 4),
+@@ -1115,10 +1125,8 @@ int bcm6856_pon_epon_init(struct bcm6856_pon_dev *pon,
+ 	if (is_10g)
+ 		epon_init_xif_xpcsrx(pon, is_10g_sym);
+ 
+-	if (is_10g_sym) {
+-		epon_set_idle_overhead(pon, 32U, 32U, 32U, false);
+-		epon_set_idle_overhead(pon, 32U, 32U, 32U, true);
+-	}
++	epon_set_idle_overhead(pon, 32U, 32U, 32U, false);
++	epon_set_idle_overhead(pon, 32U, 32U, 32U, true);
+ 
+ 	/*
+ 	 * Release EPN L2/L1 queues, upstream, and grant scheduler ONLY after
+@@ -1440,9 +1448,7 @@ void bcm6856_pon_epon_rx_frame(struct bcm6856_pon_dev *pon,
+ 					get_unaligned_be16(data + 25) : 0U;
+ 
+ 				pon->mac.epon_1g_disc_only_cnt = 0;
+-				if (epon_is_10g_sym(pon))
+-					epon_set_idle_overhead(pon, sync_t, 32U,
+-							       32U, false);
++				epon_set_idle_overhead(pon, sync_t, 32U, 32U, false);
+ 
+ 				/*
+ 				 * Pre-queue REGISTER_REQ 50 ms AFTER this
+@@ -1456,10 +1462,49 @@ void bcm6856_pon_epon_rx_frame(struct bcm6856_pon_dev *pon,
  				pon->epon_disc_llid_idx = llid_idx;
  				pon->epon_disc_g_len = g_len;
  				pon->epon_disc_sync_t = sync_t;
