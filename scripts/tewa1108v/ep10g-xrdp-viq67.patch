@@ -1,0 +1,177 @@
+diff --git a/target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_xrdp_main.c b/target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_xrdp_main.c
+index 3168750..25e6c87 100644
+--- a/target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_xrdp_main.c
++++ b/target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_xrdp_main.c
+@@ -4382,15 +4382,16 @@ static void bcm6856_do_unregister_pon_ops(void)
+ 
+ static int bcm6856_do_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable)
+ {
+-	static const u32 wan_viqs[2] = {
+-		BCM6856_DSPTCHR_WAN_VIQ_NORM,
+-		BCM6856_DSPTCHR_WAN_VIQ_EXCL,
+-	};
++	const bool tewa_ep10g = mode == BCM6856_XRDP_PON_EPON10G &&
++			      of_machine_is_compatible("tianyi,tewa-1108v");
++	const u32 excl_viq = tewa_ep10g ? 7U : BCM6856_DSPTCHR_WAN_VIQ_EXCL;
++	const u32 wan_viqs[] = { BCM6856_DSPTCHR_WAN_VIQ_NORM, excl_viq };
++	const u32 wan_mask = BIT(BCM6856_DSPTCHR_WAN_VIQ_NORM) | BIT(excl_viq);
+ 	struct bcm6856_xrdp_priv *priv;
+ 	struct bcm6856_port *pon_port;
+ 	void __iomem *rxw, *txw, *txl, *dma1, *sdma1, *disp;
+ 	bool is_epon;
+-	u32 i, v, cohr0, qdes6, qdes13, macmode_val;
++	u32 i, v, cohr0, qdes6, qdes_excl, macmode_val;
+ 
+ 	if (enable &&
+ 	    mode != BCM6856_XRDP_PON_GPON &&
+@@ -4625,9 +4626,8 @@ static int bcm6856_do_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable
+ 		break;
+ 	}
+ 	writel_relaxed(0x00301216U, rxw + BCM6856_BBH_RX_BBCFG);
+-	/* Normal VIQ = 6, Exclusive (MPCP/OAM/PLOAM) VIQ = 13 (matches U-Boot/OEM DSPTCHR) */
+-	writel_relaxed((BCM6856_DSPTCHR_WAN_VIQ_EXCL << 8) |
+-		       BCM6856_DSPTCHR_WAN_VIQ_NORM,
++	/* The TEWA EPON receive path returns credits on VIQ6/7, not 6/13. */
++	writel_relaxed((excl_viq << 8) | BCM6856_DSPTCHR_WAN_VIQ_NORM,
+ 		       rxw + BCM6856_BBH_RX_DISPVIQ);
+ 	writel_relaxed(is_epon ? 0x88080000U : 0U,
+ 		       rxw + BCM6856_BBH_RX_PATTERNDATALSB);
+@@ -4635,8 +4635,9 @@ static int bcm6856_do_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable
+ 	writel_relaxed(is_epon ? 0xfffe0000U : 0U,
+ 		       rxw + BCM6856_BBH_RX_PATTERNMASKLSB);
+ 	writel_relaxed(0U, rxw + BCM6856_BBH_RX_PATTERNMASKMSB);
+-	/* BIT(20) = exc_en: route EPON MPCP/OAM (0x8808/0x8809) or GPON/XGPON PLOAM to VIQ 13 */
+-	writel_relaxed(is_epon ? 0x00110100U : 0x00300003U,
++	/* Leave exclusive classification disabled on the asymmetric path. */
++	writel_relaxed(tewa_ep10g ? 0x00000100U :
++		       (is_epon ? 0x00110100U : 0x00300003U),
+ 		       rxw + BCM6856_BBH_RX_EXCLQCFG);
+ 	writel_relaxed(0U, rxw + BCM6856_BBH_RX_SDMAADDR);
+ 	writel_relaxed(0x00002020U, rxw + BCM6856_BBH_RX_SDMACFG);
+@@ -4658,19 +4659,14 @@ static int bcm6856_do_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable
+ 	writel_relaxed(0U, rxw + BCM6856_BBH_RX_NONETH);
+ 	writel_relaxed(0U, rxw + BCM6856_BBH_RX_CLK_GATE);
+ 
+-	/*
+-	 * 5. DSPTCHR (0x82d80000) WAN VIQ 6 (normal) & VIQ 13 (exclusive) delta ONLY!
+-	 * Zero touch to LAN VIQs 0..5 & 7..12. Silicon Q_LIMITS layout is:
+-	 *   bits[9:0]   = q_max_limit (0x3a1 = 929)
+-	 *   bits[19:10] = q_min_limit (VIQ 6 = 16, VIQ 13 = 4, matching GLB_POOL_GUARANTEED=0x93)
+-	 */
++	/* 5. Keep one descriptor allocation and coherency path for both layouts. */
+ 	cohr0 = readl_relaxed(disp + BCM6856_DSPTCHR_Q_COHRENCY(0));
+ 	if ((!readl_relaxed(disp + BCM6856_DSPTCHR_QDES_HEAD(BCM6856_DSPTCHR_WAN_VIQ_NORM)) &&
+ 	     !readl_relaxed(disp + BCM6856_DSPTCHR_QDES_TAIL(BCM6856_DSPTCHR_WAN_VIQ_NORM))) ||
+-	    (!readl_relaxed(disp + BCM6856_DSPTCHR_QDES_HEAD(BCM6856_DSPTCHR_WAN_VIQ_EXCL)) &&
+-	     !readl_relaxed(disp + BCM6856_DSPTCHR_QDES_TAIL(BCM6856_DSPTCHR_WAN_VIQ_EXCL)))) {
++	    (!readl_relaxed(disp + BCM6856_DSPTCHR_QDES_HEAD(excl_viq)) &&
++	     !readl_relaxed(disp + BCM6856_DSPTCHR_QDES_TAIL(excl_viq)))) {
+ 		/*
+-		 * Fallback only if bootloader did not pre-allocate VIQ 6 / 13:
++		 * Fallback only if bootloader did not pre-allocate the selected VIQs:
+ 		 * momentarily mask LAN DSPTCHR_VQ_EN bits 0..5 and quiesce
+ 		 * before popping shared FLLDES_HEAD/FLLDES_BFOUT.
+ 		 */
+@@ -4708,54 +4704,65 @@ static int bcm6856_do_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable
+ 		wmb();
+ 	}
+ 	qdes6 = readl_relaxed(disp + BCM6856_DSPTCHR_QDES_HEAD(BCM6856_DSPTCHR_WAN_VIQ_NORM));
+-	qdes13 = readl_relaxed(disp + BCM6856_DSPTCHR_QDES_HEAD(BCM6856_DSPTCHR_WAN_VIQ_EXCL));
+-	if (!qdes6 || !qdes13)
++	qdes_excl = readl_relaxed(disp + BCM6856_DSPTCHR_QDES_HEAD(excl_viq));
++	if (!qdes6 || !qdes_excl)
+ 		dev_warn(priv->dev,
+-			 "DSPTCHR VIQ 6/13 FLL head empty (qdes6=0x%x qdes13=0x%x fll_avail=%u)\n",
+-			 qdes6, qdes13,
++			 "DSPTCHR VIQ 6/%u FLL head empty (normal=%#x excl=%#x fll_avail=%u)\n",
++			 excl_viq, qdes6, qdes_excl,
+ 			 readl_relaxed(disp + BCM6856_DSPTCHR_FLLDES_BUFAVAIL));
+-	writel_relaxed(0xff3ff3ffU,
+-		       disp + BCM6856_DSPTCHR_CNGS_PARAMS(BCM6856_DSPTCHR_WAN_VIQ_NORM));
+-	writel_relaxed(0xff3ff3ffU,
+-		       disp + BCM6856_DSPTCHR_CNGS_PARAMS(BCM6856_DSPTCHR_WAN_VIQ_EXCL));
+-	writel_relaxed(0xff3ff3ffU,
+-		       disp + BCM6856_DSPTCHR_EGRS_CONGSTN(BCM6856_DSPTCHR_WAN_VIQ_NORM));
+-	writel_relaxed(0xff3ff3ffU,
+-		       disp + BCM6856_DSPTCHR_EGRS_CONGSTN(BCM6856_DSPTCHR_WAN_VIQ_EXCL));
+-	writel_relaxed((16U << 10) | 0x3a1U,
+-		       disp + BCM6856_DSPTCHR_Q_LIMITS(BCM6856_DSPTCHR_WAN_VIQ_NORM));
+-	writel_relaxed((4U << 10) | 0x3a1U,
+-		       disp + BCM6856_DSPTCHR_Q_LIMITS(BCM6856_DSPTCHR_WAN_VIQ_EXCL));
++	if (tewa_ep10g) {
++		/* Q_LIMITS[31:20] contains live grants, not configuration. */
++		v = readl_relaxed(disp + BCM6856_DSPTCHR_Q_LIMITS(6));
++		writel_relaxed((v & 0xfff00000U) | (8U << 10) | 0x3ffU,
++			       disp + BCM6856_DSPTCHR_Q_LIMITS(6));
++		v = readl_relaxed(disp + BCM6856_DSPTCHR_Q_LIMITS(7));
++		writel_relaxed((v & 0xfff00000U) | (16U << 10) | 0x3ffU,
++			       disp + BCM6856_DSPTCHR_Q_LIMITS(7));
++	} else {
++		writel_relaxed(0xff3ff3ffU,
++			       disp + BCM6856_DSPTCHR_CNGS_PARAMS(BCM6856_DSPTCHR_WAN_VIQ_NORM));
++		writel_relaxed(0xff3ff3ffU,
++			       disp + BCM6856_DSPTCHR_CNGS_PARAMS(BCM6856_DSPTCHR_WAN_VIQ_EXCL));
++		writel_relaxed(0xff3ff3ffU,
++			       disp + BCM6856_DSPTCHR_EGRS_CONGSTN(BCM6856_DSPTCHR_WAN_VIQ_NORM));
++		writel_relaxed(0xff3ff3ffU,
++			       disp + BCM6856_DSPTCHR_EGRS_CONGSTN(BCM6856_DSPTCHR_WAN_VIQ_EXCL));
++		writel_relaxed((16U << 10) | 0x3a1U,
++			       disp + BCM6856_DSPTCHR_Q_LIMITS(BCM6856_DSPTCHR_WAN_VIQ_NORM));
++		writel_relaxed((4U << 10) | 0x3a1U,
++			       disp + BCM6856_DSPTCHR_Q_LIMITS(BCM6856_DSPTCHR_WAN_VIQ_EXCL));
++	}
+ 	writel_relaxed(cohr0,
+ 		       disp + BCM6856_DSPTCHR_Q_COHRENCY(BCM6856_DSPTCHR_WAN_VIQ_NORM));
+ 	writel_relaxed(cohr0,
+-		       disp + BCM6856_DSPTCHR_Q_COHRENCY(BCM6856_DSPTCHR_WAN_VIQ_EXCL));
++		       disp + BCM6856_DSPTCHR_Q_COHRENCY(excl_viq));
+ 	/* Credit return to BBH_RX_WAN (BB_ID=0x2d): addr=2 (normal), addr=3 (excl) */
+ 	writel_relaxed(0x0002002dU,
+ 		       disp + BCM6856_DSPTCHR_CRDT_CFG(BCM6856_DSPTCHR_WAN_VIQ_NORM));
+ 	writel_relaxed(0x0003002dU,
+-		       disp + BCM6856_DSPTCHR_CRDT_CFG(BCM6856_DSPTCHR_WAN_VIQ_EXCL));
++		       disp + BCM6856_DSPTCHR_CRDT_CFG(excl_viq));
+ 	v = readl_relaxed(disp + BCM6856_DSPTCHR_Q_DEST);
+-	writel_relaxed(v & ~BCM6856_DSPTCHR_WAN_VIQ_MASK,
++	writel_relaxed(v & ~wan_mask,
+ 		       disp + BCM6856_DSPTCHR_Q_DEST);
+ 	for (i = 0; i < 8U; i++) {
+ 		v = readl_relaxed(disp + BCM6856_DSPTCHR_MASK_MSK_Q(i));
+ 		if (v & 0x3fU)
+-			writel_relaxed(v | BCM6856_DSPTCHR_WAN_VIQ_MASK,
++			writel_relaxed(v | wan_mask,
+ 				       disp + BCM6856_DSPTCHR_MASK_MSK_Q(i));
+ 	}
+ 	v = readl_relaxed(disp + BCM6856_DSPTCHR_MASK_DLY_Q);
+ 	if (v & 0x3fU)
+-		writel_relaxed(v | BCM6856_DSPTCHR_WAN_VIQ_MASK,
++		writel_relaxed(v | wan_mask,
+ 			       disp + BCM6856_DSPTCHR_MASK_DLY_Q);
+ 	v = readl_relaxed(disp + BCM6856_DSPTCHR_MASK_NON_DLY_Q);
+ 	if (v & 0x3fU)
+-		writel_relaxed(v | BCM6856_DSPTCHR_WAN_VIQ_MASK,
++		writel_relaxed(v | wan_mask,
+ 			       disp + BCM6856_DSPTCHR_MASK_NON_DLY_Q);
+ 	wmb();
+ 	v = readl_relaxed(disp + BCM6856_DSPTCHR_VQ_EN);
+-	writel_relaxed(v | BCM6856_DSPTCHR_WAN_VIQ_MASK,
+-		       disp + BCM6856_DSPTCHR_VQ_EN);
++	if (tewa_ep10g)
++		v &= ~BIT(BCM6856_DSPTCHR_WAN_VIQ_EXCL);
++	writel_relaxed(v | wan_mask, disp + BCM6856_DSPTCHR_VQ_EN);
+ 
+ 	/* 6. Populate Core 0 RX_FLOW_TABLE[0..255] -> virtual_port=6 (pon0) */
+ 	for (i = 0; i < BCM6856_PON_MAX_FLOWS; i++) {
+@@ -4815,6 +4822,12 @@ static int bcm6856_do_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable
+ 	wmb();
+ 	writel_relaxed(0x3U, rxw + BCM6856_BBH_RX_ENABLE);
+ 	wmb();
++	if (tewa_ep10g) {
++		v = readl_relaxed(disp + BCM6856_DSPTCHR_VQ_EN);
++		writel_relaxed((v & ~BIT(BCM6856_DSPTCHR_WAN_VIQ_EXCL)) | wan_mask,
++			       disp + BCM6856_DSPTCHR_VQ_EN);
++		wmb();
++	}
+ 
+ 	spin_unlock(&priv->tx_lock);
+ 	spin_unlock_bh(&priv->hw_lock);
