@@ -1359,6 +1359,20 @@ static u8 bcm6856_classify_tx_queue(const struct sk_buff *skb)
 	return 2;
 }
 
+/* Core 1 defers the whole FIFO when its head waits for WAN credits.
+ * Keep TEWA LAN control on Q6, raw MPCP/OAM on Q7, and WAN skbs
+ * below both. Called under tx_lock on both host allocation paths.
+ */
+static u8 bcm6856_c1_skb_queue(const struct bcm6856_port *port,
+			       const struct sk_buff *skb)
+{
+	u8 q = bcm6856_classify_tx_queue(skb) & 7U;
+
+	if (port->priv->tewa_c1_split && q >= 6U)
+		return port->is_pon ? 5U : 6U;
+	return port->is_pon && q == 7U ? 6U : q;
+}
+
 /* Drain FPM tokens RED-dropped by Core 1 hardware CNPL trTCM policer (0 leaks!) */
 static void bcm6856_tx_c1_drain_red_locked(struct bcm6856_xrdp_priv *priv)
 {
@@ -2487,14 +2501,11 @@ static netdev_tx_t bcm6856_ndo_start_xmit(struct sk_buff *skb,
 				spin_lock_bh(&priv->tx_lock);
 				if (likely(priv->tx_core1_active && priv->tx_c1_mem &&
 					   priv->tx_c1_wakeup)) {
-					u8 q = bcm6856_classify_tx_queue(skb) & 7U;
+					u8 q = bcm6856_c1_skb_queue(port, skb);
 					u32 sidx;
 					void __iomem *slot;
 					u32 max_spin;
 
-					/* R-NETDEV-01: reserve Core 1 Q7 strictly for OMCI/OAM/MPCP raw TX */
-					if (port->is_pon && q >= 7U)
-						q = 6U;
 					sidx = priv->tx_c1_prod[q] & 31U;
 					slot = priv->tx_c1_mem + 0x0800U +
 					       ((u32)q << 9) + (sidx << 4);
@@ -2719,13 +2730,11 @@ static netdev_tx_t bcm6856_ndo_start_xmit(struct sk_buff *skb,
 	spin_lock(&priv->tx_lock);
 
 	if (priv->tx_core1_active && priv->tx_c1_mem && priv->tx_c1_wakeup) {
-		u8 q = bcm6856_classify_tx_queue(skb) & 7U;
+		u8 q = bcm6856_c1_skb_queue(port, skb);
 		u32 sidx;
 		void __iomem *slot;
 		u32 max_spin;
 
-		if (port->is_pon && q >= 7U)
-			q = 6U;
 		sidx = priv->tx_c1_prod[q] & 31U;
 		slot = priv->tx_c1_mem + 0x0800U + ((u32)q << 9) + (sidx << 4);
 		max_spin = (q >= 6U) ? 96U : 16U;
@@ -4434,6 +4443,7 @@ static int bcm6856_do_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable
 
 		WRITE_ONCE(priv->pon_tx_en, false);
 		WRITE_ONCE(priv->pon_mode, BCM6856_XRDP_PON_NONE);
+		priv->tewa_c1_split = false;
 		WRITE_ONCE(priv->pon_configured, false);
 		if (pon_port) {
 			WRITE_ONCE(pon_port->link, 0);
@@ -4787,6 +4797,7 @@ static int bcm6856_do_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable
 			       priv->bbh + BCM6856_BBH_PON_ENCAP_MAP + i);
 
 	priv->pon_mode = mode;
+	priv->tewa_c1_split = tewa_ep10g;
 	priv->pon_def_flow = 0U;
 	priv->pon_def_tcont = 0U;
 	priv->pon_omci_flow = 0xffU;
