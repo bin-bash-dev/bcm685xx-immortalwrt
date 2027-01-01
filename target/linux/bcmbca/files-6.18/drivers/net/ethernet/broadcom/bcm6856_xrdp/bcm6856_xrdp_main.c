@@ -4528,6 +4528,22 @@ static void bcm6856_do_unregister_pon_ops(void)
 		synchronize_rcu();
 }
 
+static void bcm6856_pon_rx_clock_init(void __iomem *rxw, bool tewa_ep10g)
+{
+	u32 gate = 0;
+
+	if (tewa_ep10g) {
+		/* Zero enables gating with no idle margin or keep-alive.
+		 * Match stock system_attr_clock_gate_write on BBH RX 6;
+		 * leave the keep-alive interval and cycle fields intact.
+		 */
+		gate = readl_relaxed(rxw + BCM6856_BBH_RX_CLK_GATE);
+		gate &= ~(BCM6856_BBH_RX_CLK_BYPASS | BCM6856_BBH_RX_CLK_TIMER);
+		gate |= (200U << 8) | BCM6856_BBH_RX_CLK_KEEP_ALIVE;
+	}
+	writel_relaxed(gate, rxw + BCM6856_BBH_RX_CLK_GATE);
+}
+
 static int bcm6856_do_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable)
 {
 	const bool tewa_ep10g = mode == BCM6856_XRDP_PON_EPON10G &&
@@ -4806,7 +4822,7 @@ static int bcm6856_do_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable
 	writel_relaxed(macmode_val, rxw + BCM6856_BBH_RX_MACMODE);
 	writel_relaxed(0x0fU, rxw + BCM6856_BBH_RX_SBPMCFG);
 	writel_relaxed(0U, rxw + BCM6856_BBH_RX_NONETH);
-	writel_relaxed(0U, rxw + BCM6856_BBH_RX_CLK_GATE);
+	bcm6856_pon_rx_clock_init(rxw, tewa_ep10g);
 
 	/* 5. Keep one descriptor allocation and coherency path for both layouts. */
 	cohr0 = readl_relaxed(disp + BCM6856_DSPTCHR_Q_COHRENCY(0));
