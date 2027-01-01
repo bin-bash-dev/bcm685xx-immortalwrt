@@ -593,6 +593,8 @@ struct bcm6856_port {
 	bool is_2p5g;
 	bool is_pon;
 	bool opened;
+	struct hrtimer tewa_retry;
+	u8 tewa_retries;
 	int link;
 	int speed;
 	int duplex;
@@ -676,6 +678,7 @@ struct bcm6856_xrdp_priv {
 	bool tx_pktgen_quiesced;	/* Host TX paused while Core 7 runs pktgen */
 	bool tx_core1_active;		/* Core 1 dedicated 8-queue TX + CNPL QoS */
 	bool tewa_c1_split;		/* tx_lock: isolate LAN from EPON head-of-line blocking */
+	u32 tewa_data_slot;
 	void __iomem *tx_c1_mem;
 	void __iomem *tx_c1_wakeup;
 	u32 tx_c1_prod[BCM6856_TX_C1_NUM_QUEUES];
