@@ -26,7 +26,7 @@ def main():
                     'target/linux/bcmbca/base-files/lib/upgrade',
                     'target/linux/bcmbca/base-files/lib/preinit/79_ubi_rootfs_data'])
 
-    # Two XRDP patches: TEWA VIQ6/7, and per-board Core 1 control isolation.
+    # TEWA VIQ6/7, Core 1 control isolation and WAN admission.
     xr_dir = 'target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp'
     changed_xr = subprocess.run(['git', 'diff', '--name-only', 'HEAD', '--', xr_dir],
                                 capture_output=True, text=True, check=True).stdout.split()
@@ -35,7 +35,8 @@ def main():
     assert sorted(changed_xr) == expected_xr, f'unexpected XRDP changes: {changed_xr}'
     xrdp = read(f'{xr_dir}/bcm6856_xrdp_main.c')
     assert xrdp.count('u8 q = bcm6856_c1_skb_queue(port, skb);') == 2
-    assert 'priv->tewa_c1_split = tewa_ep10g;' in xrdp
+    assert 'WRITE_ONCE(priv->tewa_c1_split, tewa_ep10g);' in xrdp
+    assert 'tewa_pon_backpressure(port, wan_tcont)' in xrdp
     assert 'bcm6856_c1_tx_show' in read(f'{xr_dir}/bcm6856_debug.c')
     assert 'TEWA EPON10G XRDP: VIQ6/7 v3 queue+mask config active; upstream 5713092 TX fix' in xrdp
     assert 'BCM6856_BBH_TX_WAN_STSRNRCFG_1(i)' in read(f'{xr_dir}/bcm6856_xrdp.h')
@@ -119,7 +120,7 @@ def main():
     uc = read(f'{feed}/bcm6856-pon/files/usr/share/ucode/bcm6856/pon.uc')
     assert 'keep_synced_auto' not in uc and '--boot-sync' not in uc
 
-    print('[OK] Upstream RNR Ghost-Report microcode pure; approved patches only: XRDP VIQ6/7 v3 and C1 LAN split, TDMA apply safety, 10G/1G asym discovery timing, TEWA CTC wire format')
+    print('[OK] Upstream RNR Ghost-Report microcode pure; approved patches only: XRDP VIQ6/7 v3 and C1 LAN split/WAN admission, TDMA apply safety, 10G/1G asym discovery timing, TEWA CTC wire format')
 
 
 if __name__ == '__main__':
