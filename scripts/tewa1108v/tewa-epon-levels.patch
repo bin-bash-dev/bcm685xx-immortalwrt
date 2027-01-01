@@ -1,0 +1,86 @@
+diff --git a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon.h b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon.h
+index 29237fd..4baf501 100644
+--- a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon.h
++++ b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon.h
+@@ -1034,6 +1034,7 @@ int bcm6856_pon_epon_set_us_fec(struct bcm6856_pon_dev *pon, u8 llid_idx,
+ int bcm6856_pon_epon_set_dba(struct bcm6856_pon_dev *pon, u8 llid_idx,
+ 			     u8 qsets, u16 thresh);
+ void bcm6856_pon_epon_read_counters(struct bcm6856_pon_dev *pon);
++int bcm6856_pon_epon_queue_show(struct bcm6856_pon_dev *pon, char *buf, int at);
+ void bcm6856_pon_epon_sync_mac(struct bcm6856_pon_dev *pon);
+ int bcm6856_pon_epon_set_loopback(struct bcm6856_pon_dev *pon, bool enable);
+ 
+diff --git a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_epon.c b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_epon.c
+index b3278ec..34a626a 100644
+--- a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_epon.c
++++ b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_epon.c
+@@ -39,6 +39,7 @@
+ #include <linux/jiffies.h>
+ #include <linux/random.h>
+ #include <linux/string.h>
++#include <linux/sysfs.h>
+ #include <linux/unaligned.h>
+ 
+ #include "bcm6856_pon.h"
+@@ -119,6 +120,9 @@ static inline u32 epon_rst_xpcsrx_bit(const struct bcm6856_pon_dev *pon)
+ #define EPN_MIN_GRANT_SETUP		(EPN_OFF + 0x020U)
+ #define EPN_RESET_GNT_FIFO		(EPN_OFF + 0x024U)
+ #define EPN_RESET_L1_ACCUM		(EPN_OFF + 0x028U)
++#define EPN_L1_ACCUM_SEL		(EPN_OFF + 0x02cU)
++#define EPN_L1_SVA_BYTES		(EPN_OFF + 0x030U)
++#define EPN_L1_UVA_BYTES		(EPN_OFF + 0x034U)
+ #define EPN_RESET_L2_RPT_FIFO		(EPN_OFF + 0x044U)
+ #define EPN_ENABLE_UPSTREAM		(EPN_OFF + 0x048U)
+ #define EPN_ENABLE_UPSTREAM_FB		(EPN_OFF + 0x04cU)
+@@ -145,6 +149,7 @@ static inline u32 epon_rst_xpcsrx_bit(const struct bcm6856_pon_dev *pon)
+ #define EPN_DN_DISCOVERY_INC		(EPN_OFF + 0x124U)
+ #define EPN_DN_DISCOVERY_SIZE		(EPN_OFF + 0x128U)
+ #define EPN_FEC_IPG_LENGTH		(EPN_OFF + 0x12cU)
++#define EPN_L1_UNSHAPED_EMPTY		(EPN_OFF + 0x27cU)
+ #define EPN_TX_L2S_QUE_EMPTY		(EPN_OFF + 0x2c0U)
+ #define EPN_FEC_IPG_1G_US		0x142a390aU
+ #define EPN_FEC_IPG_10G_US_FEC		0x140d0d0aU
+@@ -1676,6 +1681,29 @@ void bcm6856_pon_epon_rx_frame(struct bcm6856_pon_dev *pon,
+  * 6. Periodic Poll, 2s 10G RS-FEC Auto-Toggle, Counters & Deregister
+  * ========================================================================= */
+ 
++/* Under pon->lock, only for registered asymmetric LLID 0. These are
++ * live levels, not the read-clear DPORT statistics. Do not change the
++ * accumulator selector or interpret the 30-bit values as frame counts. */
++int bcm6856_pon_epon_queue_show(struct bcm6856_pon_dev *pon, char *buf, int at)
++{
++	u32 sel, sva, uva, dqu, l1, l2;
++
++	if (pon->stopping || !pon->mac.hw_active || pon->state != PON_STATE_E3 ||
++	    !pon->mac.llid_registered[0] || !tewa_asym(pon) ||
++	    !epon_subblock_ready(pon, EPON_RST_EPN_N))
++		return 0;
++
++	sel = readl(pon->epon_top + EPN_L1_ACCUM_SEL) & 0x3ffU;
++	sva = readl(pon->epon_top + EPN_L1_SVA_BYTES) & 0x3fffffffU;
++	uva = readl(pon->epon_top + EPN_L1_UVA_BYTES) & 0x3fffffffU;
++	dqu = readl(pon->epon_top + epn_l1s_que_empty_off(pon)) & 1U;
++	l1 = readl(pon->epon_top + EPN_L1_UNSHAPED_EMPTY) & 1U;
++	l2 = readl(pon->epon_top + epn_l2s_que_empty_off(pon)) & 1U;
++	return sysfs_emit_at(buf, at, "tewa_l1_dqu=%u\ntewa_l1_empty=%u\ntewa_l2_empty=%u\n"
++			     "tewa_sel=%u\ntewa_sva=%u\ntewa_uva=%u\n",
++			     dqu, l1, l2, sel, sva, uva);
++}
++
+ void bcm6856_pon_epon_read_counters(struct bcm6856_pon_dev *pon)
+ {
+ 	u32 val, f0, f1, f2;
+diff --git a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_main.c b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_main.c
+index b334135..c31109b 100644
+--- a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_main.c
++++ b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_main.c
+@@ -4773,6 +4773,9 @@ static ssize_t mac_counters_show(struct kobject *kobj,
+ 		       m->irq_gpon_tx_cnt,
+ 		       m->irq_ngpon_rx_cnt,
+ 		       m->irq_ngpon_tx_cnt);
++	if (m->hw_mode == BCM6856_PON_MODE_EPON_D10G && n > 0 && n < PAGE_SIZE &&
++	    of_machine_is_compatible("tianyi,tewa-1108v"))
++		n += bcm6856_pon_epon_queue_show(pon, buf, n);
+ 	mutex_unlock(&pon->lock);
+ 	return n;
+ }

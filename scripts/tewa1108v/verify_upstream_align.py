@@ -38,6 +38,7 @@ def main():
     assert 'WRITE_ONCE(priv->tewa_c1_split, tewa_ep10g);' in xrdp
     assert 'tewa_pon_backpressure(port, wan_tcont)' in xrdp
     assert 'tewa_tx_progress(priv, c.tx_ddrpkt + c.tx_srampkt)' in xrdp
+    assert 'align = tewa_align_frame(port, skb);' in xrdp and 'skb_put_padto(skb, skb->len + 1U)' in xrdp
     assert 'bcm6856_c1_tx_show' in read(f'{xr_dir}/bcm6856_debug.c')
     assert 'TEWA EPON10G XRDP: VIQ6/7 v3 queue+mask config active; upstream 5713092 TX fix' in xrdp
     assert 'BCM6856_BBH_TX_WAN_STSRNRCFG_1(i)' in read(f'{xr_dir}/bcm6856_xrdp.h')
@@ -58,6 +59,8 @@ def main():
     expected_changed = sorted([
         'bcm6856-pon/files/usr/share/ucode/bcm6856/pon.uc',
         'bcm6856-pon/kmod/bcm6856_pon_epon.c',
+        'bcm6856-pon/kmod/bcm6856_pon.h',
+        'bcm6856-pon/kmod/bcm6856_pon_main.c',
         'bcm6856-pon/src/bcm6856_oam.c',
     ])
     assert sorted(changed) == expected_changed, f'unexpected feed changes: {changed}'
@@ -68,6 +71,11 @@ def main():
     assert 'lbe_active_low=' in main_c and 'los_gpio_is_sd=' in main_c and 'i2c_rx_los_is_sd=' in main_c
 
     epon = read(f'{feed}/bcm6856-pon/kmod/bcm6856_pon_epon.c')
+    levels = epon.split('int bcm6856_pon_epon_queue_show(', 1)[1].split('\n}', 1)[0]
+    assert 'bcm6856_pon_epon_queue_show(pon, buf, n)' in main_c
+    assert 'epon_subblock_ready(pon, EPON_RST_EPN_N)' in levels and 'PON_STATE_E3' in levels
+    assert levels.count('readl(') == 6 and 'writel' not in levels and 'read_stat' not in levels
+    assert 'tewa_l1_empty=' in levels and 'tewa_l2_empty=' in levels
     assert 'rst &= ~epon_rst_xpcstx_bit(pon);' in epon
     assert 'TEWA EPON10G ASYM discovery: immediate REGISTER_REQ, live MPCP timestamp, full-window slot offset' in epon
     assert 'slot_tq = 42U + sync_t + 66U;' in epon
@@ -121,7 +129,7 @@ def main():
     uc = read(f'{feed}/bcm6856-pon/files/usr/share/ucode/bcm6856/pon.uc')
     assert 'keep_synced_auto' not in uc and '--boot-sync' not in uc
 
-    print('[OK] Upstream RNR Ghost-Report microcode pure; approved patches only: XRDP VIQ6/7 v3 and C1 LAN split/WAN admission, TDMA apply safety, 10G/1G asym discovery timing, TEWA CTC wire format')
+    print('[OK] Upstream RNR Ghost-Report microcode pure; approved patches only: XRDP VIQ6/7 v3 and C1 LAN split/WAN admission, TQ tail and passive EPN levels, TDMA apply safety, 10G/1G asym discovery timing, TEWA CTC wire format')
 
 
 if __name__ == '__main__':

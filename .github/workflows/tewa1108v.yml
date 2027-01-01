@@ -82,7 +82,7 @@ jobs:
           git apply -p1 --whitespace=error scripts/tewa1108v/tewa-c1-wan-admission.patch
           git apply -p1 --check --whitespace=error scripts/tewa1108v/tewa-bbh-stall.patch
           git apply -p1 --whitespace=error scripts/tewa1108v/tewa-bbh-stall.patch
-          for p in tdma-apply.patch epon-asym-discovery-timing.patch ctc10g-wire-format.patch; do
+          for p in tdma-apply.patch epon-asym-discovery-timing.patch ctc10g-wire-format.patch tewa-epon-levels.patch; do
             git -C feeds/bcm685xx apply -p3 --check --whitespace=error "$PWD/scripts/tewa1108v/$p"
             git -C feeds/bcm685xx apply -p3 --whitespace=error "$PWD/scripts/tewa1108v/$p"
           done
@@ -128,7 +128,7 @@ jobs:
           path: |
             openwrt/staging_dir
             openwrt/build_dir
-          key: tewa-sb-${{ runner.os }}-${{ env.BUILD19_BASE }}-${{ env.BCM_FEED }}-${{ env.CACHE_GEN }}-${{ hashFiles('openwrt/scripts/tewa1108v/ep10g-xrdp-viq67.patch', 'openwrt/scripts/tewa1108v/tewa-c1-lan-isolation.patch', 'openwrt/scripts/tewa1108v/tewa-c1-wan-admission.patch', 'openwrt/scripts/tewa1108v/tewa-bbh-stall.patch') }}
+          key: tewa-sb-${{ runner.os }}-${{ env.BUILD19_BASE }}-${{ env.BCM_FEED }}-${{ env.CACHE_GEN }}-${{ hashFiles('openwrt/scripts/tewa1108v/ep10g-xrdp-viq67.patch', 'openwrt/scripts/tewa1108v/tewa-c1-lan-isolation.patch', 'openwrt/scripts/tewa1108v/tewa-c1-wan-admission.patch', 'openwrt/scripts/tewa1108v/tewa-bbh-stall.patch', 'openwrt/scripts/tewa1108v/tewa-epon-levels.patch') }}
           restore-keys: |
             tewa-sb-${{ runner.os }}-${{ env.BUILD19_BASE }}-${{ env.BCM_FEED }}-
             tewa-sb-${{ runner.os }}-4ff17417f298300c48cbbeec7ecbf576cec16f54-954e50a4cac85d7bdb25fb094e5a75a2ec9a4713-
@@ -202,7 +202,7 @@ jobs:
           path: |
             openwrt/staging_dir
             openwrt/build_dir
-          key: tewa-sb-${{ runner.os }}-${{ env.BUILD19_BASE }}-${{ env.BCM_FEED }}-${{ env.CACHE_GEN }}-${{ hashFiles('openwrt/scripts/tewa1108v/ep10g-xrdp-viq67.patch', 'openwrt/scripts/tewa1108v/tewa-c1-lan-isolation.patch', 'openwrt/scripts/tewa1108v/tewa-c1-wan-admission.patch', 'openwrt/scripts/tewa1108v/tewa-bbh-stall.patch') }}
+          key: tewa-sb-${{ runner.os }}-${{ env.BUILD19_BASE }}-${{ env.BCM_FEED }}-${{ env.CACHE_GEN }}-${{ hashFiles('openwrt/scripts/tewa1108v/ep10g-xrdp-viq67.patch', 'openwrt/scripts/tewa1108v/tewa-c1-lan-isolation.patch', 'openwrt/scripts/tewa1108v/tewa-c1-wan-admission.patch', 'openwrt/scripts/tewa1108v/tewa-bbh-stall.patch', 'openwrt/scripts/tewa1108v/tewa-epon-levels.patch') }}
 
       - name: Upload build outputs before strict Verify
         if: success()
@@ -229,6 +229,7 @@ jobs:
             grep -aFq 'TEWA EPON LIF idle timing: burst_on=' "$mod"
             grep -aFq 'TEWA EPON discovery busy:' "$mod"
             grep -aFq 'TEWA EPON egress: epn=' "$mod"
+            grep -aFq 'tewa_l1_dqu=%u' "$mod"
           done
           daemons=(openwrt/build_dir/target-*/root-*/usr/sbin/bcm6856-omcid)
           test "${#daemons[@]}" -gt 0
@@ -245,7 +246,8 @@ jobs:
             grep -aFq 'TEWA EPON10G XRDP: VIQ6/7 v3 queue+mask config active; upstream 5713092 TX fix' "$vm"
             grep -aFq 'active=1 split=%u tc=%u host=%u fp=%u hw=%u inflight=%u' "$vm"
             grep -aFq 'paced=1 waits=%llu posts=%llu' "$vm"
-            grep -aFq 'progress=1 timeouts=%u hw_moves=%u' "$vm"
+            grep -aFq 'progress=1 timeouts=%u passive=1' "$vm"
+            grep -aFq 'alignment=1 aligned=%llu odd_data=%llu odd_raw=%llu' "$vm"
           done
           userspace=(openwrt/build_dir/target-*/root-*/usr/share/ucode/bcm6856/pon.uc)
           test "${#userspace[@]}" -gt 0

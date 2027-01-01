@@ -34,15 +34,22 @@ def function(source, name):
     return source[source.rindex('\n', 0, start):source.index('\n}', start)+2] + '\n'
 
 defines = '\n'.join(line for line in header.splitlines() if re.match(
-    r'#define BCM6856_(TCAM_SKB_PRIO_(MASK|MAGIC)|TX_C1_NUM_QUEUES|PON_MAX_TCONTS|C1_WAN_(HOST|FP)_CNT|BBH_WAN_TX_SEQ)\b', line))
+    r'#define BCM6856_(TCAM_SKB_PRIO_(MASK|MAGIC)|TX_C1_NUM_QUEUES|PON_MAX_TCONTS|PON_MAX_MTU|C1_WAN_(HOST|FP)_CNT|BBH_WAN_TX_SEQ)\b', line))
 functions = function(main, 'bcm6856_classify_tx_queue') + function(main, 'bcm6856_c1_skb_queue')
 for name in ('tewa_pon_busy','tewa_pon_retry','tewa_pon_backpressure'):
     functions += function(main, name)
 functions += function(main,'tewa_stalled')
+functions += function(main,'tewa_align_frame')
 watch = header[header.index('struct tewa_tx_watch {'):]
 watch = watch[:watch.index('};')+2]
 recovery = function(main,'tewa_tx_progress')
-assert 'bcm6856_flush_bbh_locked(priv, 0)' in recovery and 'writeb' not in recovery
+assert 'flush' not in recovery and 'write' not in recovery and 's->timeouts++' in recovery
+tx = function(main,'bcm6856_ndo_start_xmit')
+assert tx.rindex('return NETDEV_TX_BUSY') < tx.index('align = tewa_align_frame(port, skb)')
+assert tx.index('skb_put_padto(skb, skb->len + 1U)') < tx.index('u32 raw_tok = readl_relaxed')
+assert tx.count('priv->tewa_watch.aligned += align;') == 2
+assert 'align_frame' not in raw and 'skb_put_padto' not in raw and 'odd_raw += len & 1U' in raw
+assert 'bcm6856_xrdp_pon_flush_tcont' not in recovery
 assert main.count('txw + BCM6856_BBH_TX_WAN_FLUSH);') == 2
 snapshot = function(debug, 'bcm6856_c1_tx_show')
 assert not re.search(r'write[bwl]|BBH_(?:TX_DBG|RX_PM)', snapshot)
@@ -58,6 +65,7 @@ typedef unsigned long long u64;
 struct hrtimer { int state; };
 enum hrtimer_restart { INACTIVE };
 #define ETH_HLEN 14
+#define ETH_ZLEN 60U
 #define ETH_P_8021Q 0x8100
 #define ETH_P_8021AD 0x88a8
 #define ETH_P_IP 0x0800
@@ -144,6 +152,31 @@ int main(void) {
     }
     assert(!bcm6856_c1_tx_show(&s,NULL) && strstr(logbuf,"active=0"));
     p.tx_core1_active=p.pon_configured=true;
+    /* Exercise actual eligibility, including the PPP peer controls (66/67B). */
+    u8 pkt[2048]={0}; struct sk_buff z={.data=pkt,.len=67,.headlen=4};
+    for (u32 q=0;q<=2;q++) {
+        u32 off=14+q*4; memset(pkt,0,sizeof(pkt));
+        if (q) { pkt[12]=0x81; pkt[13]=0; }
+        if (q==2) {pkt[16]=0x88; pkt[17]=0xa8;}
+        pkt[off-2]=0x88; pkt[off-1]=0x64; pkt[off]=0x11;
+        for (u32 n=60;n<=2047;n++) {
+            z.len=n; u32 plen=n-off-6;
+            pkt[off+4]=plen>>8; pkt[off+5]=plen;
+            assert(tewa_align_frame(&pon,&z)==(n%2 && n<BCM6856_PON_MAX_MTU));
+            assert(!tewa_align_frame(&lan,&z));
+        }
+        z.len=67; pkt[off+4]=0; pkt[off+5]=z.len-off-6;
+        pkt[off-1]=0x63; assert(tewa_align_frame(&pon,&z));
+        pkt[off+5]--; assert(!tewa_align_frame(&pon,&z)); /* trailer */
+        pkt[off-1]=0x09; assert(!tewa_align_frame(&pon,&z)); /* slow protocols */
+        pkt[off-2]=8; pkt[off-1]=0; pkt[off]=0x45; pkt[off+3]=z.len-off;
+        assert(tewa_align_frame(&pon,&z));
+        pkt[off-2]=0x86; pkt[off-1]=0xdd; pkt[off]=0x60; pkt[off+5]=z.len-off-40;
+        assert(tewa_align_frame(&pon,&z));
+        p.tewa_c1_split=false; assert(!tewa_align_frame(&pon,&z)); p.tewa_c1_split=true;
+        p.tx_core1_active=false; assert(!tewa_align_frame(&pon,&z)); p.tx_core1_active=true;
+    }
+    puts("PASS: TQ tail eligibility, 60..2047B, PPPoE/IP, 0..2 VLAN, LAN/raw exclusions");
     mem[0xbc+2]=0x17; mem[0xbc+3]=0xf0; /* Q7 slot 31 */
     mem[0x17f0]=0x80; mem[0x17f7]=0x2e;
     mem[0xb8]=0xff; /* bad Q6 offset must not be followed */
@@ -203,7 +236,7 @@ int main(void) {
             assert(!tewa_stalled(w,4558,2*n+1,121,0,(u8)(121-n)));
         }
     }
-    puts("PASS: nonzero progress, exact 5 with pressure, wrap, rearm and failed-abort lockout");
+    puts("PASS: nonzero progress, exact 5 with pressure, wrap, rearm and diagnostic-only lockout");
     puts("PASS: pre-allocation hold and timer, all 256 credit deltas, C1 owner, LAN reuse, shutdown");
     puts("PASS: C1 FPM/SBPM call sites; all 8 classes, ARP/ICMP/SSH/IPv6/VLAN, Q7 raw, cursor bounds and sequence wrap");
     return 0;
