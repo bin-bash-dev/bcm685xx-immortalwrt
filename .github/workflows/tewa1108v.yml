@@ -76,12 +76,15 @@ jobs:
           set -euo pipefail
           git apply -p1 --check --whitespace=error scripts/tewa1108v/ep10g-xrdp-viq67.patch
           git apply -p1 --whitespace=error scripts/tewa1108v/ep10g-xrdp-viq67.patch
+          git apply -p1 --check --whitespace=error scripts/tewa1108v/tewa-c1-lan-isolation.patch
+          git apply -p1 --whitespace=error scripts/tewa1108v/tewa-c1-lan-isolation.patch
           for p in tdma-apply.patch epon-asym-discovery-timing.patch ctc10g-wire-format.patch; do
             git -C feeds/bcm685xx apply -p3 --check --whitespace=error "$PWD/scripts/tewa1108v/$p"
             git -C feeds/bcm685xx apply -p3 --whitespace=error "$PWD/scripts/tewa1108v/$p"
           done
           python3 scripts/tewa1108v/verify_upstream_align.py
           python3 scripts/tewa1108v/test_tdma_apply.py feeds/bcm685xx/bcm6856-pon/files/usr/share/ucode/bcm6856/pon.uc
+          python3 scripts/tewa1108v/test_c1_isolation.py
 
           ! grep -q 'tewa_pon_pool_guard' feeds/bcm685xx/bcm6856-pon/kmod/*.[ch]
           ! grep -q 'keep_synced_auto' feeds/bcm685xx/bcm6856-pon/files/usr/share/ucode/bcm6856/pon.uc
@@ -121,7 +124,7 @@ jobs:
           path: |
             openwrt/staging_dir
             openwrt/build_dir
-          key: tewa-sb-${{ runner.os }}-${{ env.BUILD19_BASE }}-${{ env.BCM_FEED }}-${{ env.CACHE_GEN }}
+          key: tewa-sb-${{ runner.os }}-${{ env.BUILD19_BASE }}-${{ env.BCM_FEED }}-${{ env.CACHE_GEN }}-${{ hashFiles('openwrt/scripts/tewa1108v/ep10g-xrdp-viq67.patch', 'openwrt/scripts/tewa1108v/tewa-c1-lan-isolation.patch') }}
           restore-keys: |
             tewa-sb-${{ runner.os }}-${{ env.BUILD19_BASE }}-${{ env.BCM_FEED }}-
             tewa-sb-${{ runner.os }}-4ff17417f298300c48cbbeec7ecbf576cec16f54-954e50a4cac85d7bdb25fb094e5a75a2ec9a4713-
@@ -195,7 +198,7 @@ jobs:
           path: |
             openwrt/staging_dir
             openwrt/build_dir
-          key: tewa-sb-${{ runner.os }}-${{ env.BUILD19_BASE }}-${{ env.BCM_FEED }}-${{ env.CACHE_GEN }}
+          key: tewa-sb-${{ runner.os }}-${{ env.BUILD19_BASE }}-${{ env.BCM_FEED }}-${{ env.CACHE_GEN }}-${{ hashFiles('openwrt/scripts/tewa1108v/ep10g-xrdp-viq67.patch', 'openwrt/scripts/tewa1108v/tewa-c1-lan-isolation.patch') }}
 
       - name: Upload build outputs before strict Verify
         if: success()
@@ -236,6 +239,7 @@ jobs:
           test "${#vmlinux[@]}" -gt 0
           for vm in "${vmlinux[@]}"; do
             grep -aFq 'TEWA EPON10G XRDP: VIQ6/7 v3 queue+mask config active; upstream 5713092 TX fix' "$vm"
+            grep -aFq 'active=1 split=%u tc=%u host=%u fp=%u hw=%u inflight=%u' "$vm"
           done
           userspace=(openwrt/build_dir/target-*/root-*/usr/share/ucode/bcm6856/pon.uc)
           test "${#userspace[@]}" -gt 0
