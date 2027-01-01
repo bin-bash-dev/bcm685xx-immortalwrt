@@ -1,0 +1,192 @@
+diff --git a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon.h b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon.h
+index 29237fd..4baf501 100644
+--- a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon.h
++++ b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon.h
+@@ -1034,6 +1034,7 @@ int bcm6856_pon_epon_set_us_fec(struct bcm6856_pon_dev *pon, u8 llid_idx,
+ int bcm6856_pon_epon_set_dba(struct bcm6856_pon_dev *pon, u8 llid_idx,
+ 			     u8 qsets, u16 thresh);
+ void bcm6856_pon_epon_read_counters(struct bcm6856_pon_dev *pon);
++int bcm6856_pon_epon_queue_show(struct bcm6856_pon_dev *pon, char *buf, int at);
+ void bcm6856_pon_epon_sync_mac(struct bcm6856_pon_dev *pon);
+ int bcm6856_pon_epon_set_loopback(struct bcm6856_pon_dev *pon, bool enable);
+ 
+diff --git a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_epon.c b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_epon.c
+index e0a5722..cc8b567 100644
+--- a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_epon.c
++++ b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_epon.c
+@@ -40,6 +40,7 @@
+ #include <linux/of.h>
+ #include <linux/random.h>
+ #include <linux/string.h>
++#include <linux/sysfs.h>
+ #include <linux/unaligned.h>
+ 
+ #include "bcm6856_pon.h"
+@@ -120,6 +121,9 @@ static inline u32 epon_rst_xpcsrx_bit(const struct bcm6856_pon_dev *pon)
+ #define EPN_MIN_GRANT_SETUP		(EPN_OFF + 0x020U)
+ #define EPN_RESET_GNT_FIFO		(EPN_OFF + 0x024U)
+ #define EPN_RESET_L1_ACCUM		(EPN_OFF + 0x028U)
++#define EPN_L1_ACCUM_SEL		(EPN_OFF + 0x02cU)
++#define EPN_L1_SVA_BYTES		(EPN_OFF + 0x030U)
++#define EPN_L1_UVA_BYTES		(EPN_OFF + 0x034U)
+ #define EPN_RESET_L2_RPT_FIFO		(EPN_OFF + 0x044U)
+ #define EPN_ENABLE_UPSTREAM		(EPN_OFF + 0x048U)
+ #define EPN_ENABLE_UPSTREAM_FB		(EPN_OFF + 0x04cU)
+@@ -146,6 +150,7 @@ static inline u32 epon_rst_xpcsrx_bit(const struct bcm6856_pon_dev *pon)
+ #define EPN_DN_DISCOVERY_INC		(EPN_OFF + 0x124U)
+ #define EPN_DN_DISCOVERY_SIZE		(EPN_OFF + 0x128U)
+ #define EPN_FEC_IPG_LENGTH		(EPN_OFF + 0x12cU)
++#define EPN_L1_UNSHAPED_EMPTY		(EPN_OFF + 0x27cU)
+ #define EPN_TX_L2S_QUE_EMPTY		(EPN_OFF + 0x2c0U)
+ #define EPN_FEC_IPG_1G_US		0x142a390aU
+ #define EPN_FEC_IPG_10G_US_FEC		0x140d0d0aU
+@@ -202,6 +207,8 @@ static inline u32 epon_rst_xpcsrx_bit(const struct bcm6856_pon_dev *pon)
+ #define LIF_RX_AGG_ERR_BYTES		(LIF_OFF + 0x0ecU)
+ #define LIF_RX_AGG_COR_BLKS		(LIF_OFF + 0x0f8U)
+ #define LIF_RX_AGG_UNCOR_BLKS		(LIF_OFF + 0x0fcU)
++#define LIF_TX_PKT_CNT			(LIF_OFF + 0x108U)
++#define LIF_TX_MPCP_PKT_CNT		(LIF_OFF + 0x124U)
+ 
+ /* XIF (+0x2800) */
+ #define XIF_CTL				(XIF_OFF + 0x000U)
+@@ -587,6 +594,10 @@ static void epon_set_idle_overhead(struct bcm6856_pon_dev *pon, u16 sync_tq,
+ 		       pon->epon_top + LIF_LASER_OFF_IDLE);
+ 		writel(on_total, pon->epon_top + LIF_FEC_INIT_IDLE);
+ 		writel(on_total + 4U, pon->epon_top + LIF_SEC_UP_MPCP_OFF);
++		dev_info_once(pon->dev,
++			      "TEWA EPON LIF idle timing: burst_on=%u off_idle=0x%08x mpcp_off=%u\n",
++			      on_total, (on_total << 16) | (off_tq | 0x80U),
++			      on_total + 4U);
+ 	}
+ 
+ 	if (epon_subblock_ready(pon, EPON_RST_EPN_N)) {
+@@ -1302,7 +1313,7 @@ static void epon_soft_reset_llid_locked(struct bcm6856_pon_dev *pon,
+ }
+ 
+ /* Both the RX worker and the delayed worker hold pon->lock. */
+-static void epon_queue_discovery_locked(struct bcm6856_pon_dev *pon)
++static void epon_queue_discovery_locked(struct bcm6856_pon_dev *pon, u32 start_tq)
+ {
+ 	u8 llid_idx = pon->epon_disc_llid_idx;
+ 	u32 gate_off, l1s, l2e;
+@@ -1323,6 +1334,9 @@ static void epon_queue_discovery_locked(struct bcm6856_pon_dev *pon)
+ 	l2e = readl(pon->epon_top + epn_l2s_que_empty_off(pon));
+ 	l1s = readl(pon->epon_top + epn_l1s_que_empty_off(pon));
+ 	if (!(l2e & BIT(llid_idx)) || !(l1s & BIT(llid_idx))) {
++		dev_warn_ratelimited(pon->dev,
++			"TEWA EPON discovery busy: q=%u l1=%08x l2=%08x\n",
++			llid_idx, l1s, l2e);
+ 		return;
+ 	}
+ 
+@@ -1357,6 +1371,13 @@ static void epon_queue_discovery_locked(struct bcm6856_pon_dev *pon)
+ 	pon->mac.mpcp_contention_streak++;
+ 	if (pon->state == PON_STATE_E1)
+ 		bcm6856_pon_set_state_locked(pon, PON_STATE_E2, "mpcp_discovery_req");
++	if (asym && pon->tx_mpcp <= 5U) {
++		dev_info_once(pon->dev,
++			"TEWA EPON10G ASYM discovery: immediate REGISTER_REQ, live MPCP timestamp, full-window slot offset\n");
++		dev_info(pon->dev, "TEWA EPON window: q=%u lead_tq=%d length=%u sync=%u seed=%u\n",
++			 llid_idx, (s32)(start_tq - pon->mac.local_mpcp_tq),
++			 g_len, sync_t, gate_off);
++	}
+ }
+ 
+ void bcm6856_pon_epon_disc_work_fn(struct work_struct *work)
+@@ -1365,7 +1386,7 @@ void bcm6856_pon_epon_disc_work_fn(struct work_struct *work)
+ 		container_of(work, struct bcm6856_pon_dev, epon_disc_work.work);
+ 
+ 	mutex_lock(&pon->lock);
+-	epon_queue_discovery_locked(pon);
++	epon_queue_discovery_locked(pon, 0);
+ 	mutex_unlock(&pon->lock);
+ }
+ 
+@@ -1463,7 +1484,7 @@ void bcm6856_pon_epon_rx_frame(struct bcm6856_pon_dev *pon,
+ 				pon->epon_disc_g_len = g_len;
+ 				pon->epon_disc_sync_t = sync_t;
+ 				if (tewa_asym(pon))
+-					epon_queue_discovery_locked(pon);
++					epon_queue_discovery_locked(pon, get_unaligned_be32(data + 21));
+ 				else if (!READ_ONCE(pon->stopping))
+ 					mod_delayed_work(system_wq,
+ 							 &pon->epon_disc_work,
+@@ -1661,6 +1682,29 @@ void bcm6856_pon_epon_rx_frame(struct bcm6856_pon_dev *pon,
+  * 6. Periodic Poll, 2s 10G RS-FEC Auto-Toggle, Counters & Deregister
+  * ========================================================================= */
+ 
++/* Under pon->lock, only for registered asymmetric LLID 0. These are
++ * live levels, not the read-clear DPORT statistics. Do not change the
++ * accumulator selector or interpret the 30-bit values as frame counts. */
++int bcm6856_pon_epon_queue_show(struct bcm6856_pon_dev *pon, char *buf, int at)
++{
++	u32 sel, sva, uva, dqu, l1, l2;
++
++	if (pon->stopping || !pon->mac.hw_active || pon->state != PON_STATE_E3 ||
++	    !pon->mac.llid_registered[0] || !tewa_asym(pon) ||
++	    !epon_subblock_ready(pon, EPON_RST_EPN_N))
++		return 0;
++
++	sel = readl(pon->epon_top + EPN_L1_ACCUM_SEL) & 0x3ffU;
++	sva = readl(pon->epon_top + EPN_L1_SVA_BYTES) & 0x3fffffffU;
++	uva = readl(pon->epon_top + EPN_L1_UVA_BYTES) & 0x3fffffffU;
++	dqu = readl(pon->epon_top + epn_l1s_que_empty_off(pon)) & 1U;
++	l1 = readl(pon->epon_top + EPN_L1_UNSHAPED_EMPTY) & 1U;
++	l2 = readl(pon->epon_top + epn_l2s_que_empty_off(pon)) & 1U;
++	return sysfs_emit_at(buf, at, "tewa_l1_dqu=%u\ntewa_l1_empty=%u\ntewa_l2_empty=%u\n"
++			     "tewa_sel=%u\ntewa_sva=%u\ntewa_uva=%u\n",
++			     dqu, l1, l2, sel, sva, uva);
++}
++
+ void bcm6856_pon_epon_read_counters(struct bcm6856_pon_dev *pon)
+ {
+ 	u32 val, f0, f1, f2;
+@@ -1693,6 +1737,16 @@ void bcm6856_pon_epon_read_counters(struct bcm6856_pon_dev *pon)
+ 		epon_epn_read_stat(pon, 1, 15, &f1);
+ 		epon_epn_read_stat(pon, 1, 16, &f2);
+ 		pon->mac.epon_tx_frames += (u64)f0 + f1 + f2;
++		/* Probe the next MAC stage only on the first discovery frames. */
++		if ((f0 || f1 || f2) && pon->mac.epon_tx_frames <= 5U &&
++		    tewa_asym(pon) && !epon_any_llid_registered(pon) &&
++		    epon_subblock_ready(pon, EPON_RST_LIF_N)) {
++			u32 packets = readl(pon->epon_top + LIF_TX_PKT_CNT);
++			u32 mpcp = readl(pon->epon_top + LIF_TX_MPCP_PKT_CNT);
++
++			dev_info(pon->dev, "TEWA EPON egress: epn=%llu lif_pkts=%u lif_mpcp=%u\n",
++				 pon->mac.epon_tx_frames, packets, mpcp);
++		}
+ 	}
+ 
+ 	/* 10G XPCSRX RS-FEC(255,223) & 64b/66b counters */
+diff --git a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_main.c b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_main.c
+index fa6c000..41957b1 100644
+--- a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_main.c
++++ b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_main.c
+@@ -4777,6 +4777,9 @@ static ssize_t mac_counters_show(struct kobject *kobj,
+ 		       m->irq_gpon_tx_cnt,
+ 		       m->irq_ngpon_rx_cnt,
+ 		       m->irq_ngpon_tx_cnt);
++	if (m->hw_mode == BCM6856_PON_MODE_EPON_D10G && n > 0 && n < PAGE_SIZE &&
++	    of_machine_is_compatible("tianyi,tewa-1108v"))
++		n += bcm6856_pon_epon_queue_show(pon, buf, n);
+ 	mutex_unlock(&pon->lock);
+ 	return n;
+ }
+diff --git a/feeds/bcm685xx/bcm6856-pon/src/bcm6856_oam.c b/feeds/bcm685xx/bcm6856-pon/src/bcm6856_oam.c
+index 9384aea..e1cc51f 100644
+--- a/feeds/bcm685xx/bcm6856-pon/src/bcm6856_oam.c
++++ b/feeds/bcm685xx/bcm6856-pon/src/bcm6856_oam.c
+@@ -1315,6 +1315,13 @@ static size_t handle_ctc_churning(struct oam_state *st, const uint8_t oui[3],
+ 	st->churn_llid_idx = st->last_rx_llid_idx;
+ 	st->churn_key_pending = true;
+ 	st->churning_count++;
++	if (st->event_cb && st->churning_count < 8u) {
++		char note[112];
++		snprintf(note, sizeof(note), "op=%u index=%u slot=%u ctc30=%u bytes=%u",
++			 (unsigned)body[0], (unsigned)body[1], (unsigned)reply_slot,
++			 (unsigned)ctc_request, (unsigned)st->enc_key_len);
++		oam_emit_event(st, "info", "ctc_slot", note);
++	}
+ 
+ 	pdu[pos++] = 0x03u;
+ 	pon_put_be16(&pdu[pos], current_oam_flags(st));

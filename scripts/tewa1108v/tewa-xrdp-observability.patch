@@ -1,0 +1,311 @@
+diff --git a/target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_debug.c b/target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_debug.c
+index df923de..49e88fa 100644
+--- a/target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_debug.c
++++ b/target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_debug.c
+@@ -189,6 +189,75 @@ static int bcm6856_ports_status_show(struct seq_file *s, void *unused)
+ }
+ DEFINE_SHOW_ATTRIBUTE(bcm6856_ports_status);
+ 
++/* Non-destructive Core 1 SRAM only. TX_Q_CONS holds a byte offset, not
++ * an index; never follow it unless it points inside the expected ring.
++ */
++static int bcm6856_c1_tx_show(struct seq_file *s, void *unused)
++{
++	struct bcm6856_xrdp_priv *priv = s->private;
++	struct {
++		u32 prod, cons, valid, dest, stable;
++	} qs[BCM6856_TX_C1_NUM_QUEUES] = {};
++	void __iomem *mem;
++	u32 q, tc;
++	u8 hc, fc, hw;
++	u64 waits, posts;
++	u32 timeouts;
++	u64 aligned, odd_data, odd_raw;
++	bool split;
++
++	spin_lock_bh(&priv->tx_lock);
++	mem = priv->tx_c1_mem;
++	tc = priv->pon_def_tcont;
++	if (!priv->tx_core1_active || !mem || !priv->bbh || !priv->pon_configured ||
++	    tc >= BCM6856_PON_MAX_TCONTS || READ_ONCE(priv->stopping)) {
++		spin_unlock_bh(&priv->tx_lock);
++		seq_puts(s, "active=0\n");
++		return 0;
++	}
++	split = priv->tewa_c1_split;
++	waits = priv->tewa_waits;
++	posts = priv->tewa_posts;
++	timeouts = priv->tewa_watch.timeouts;
++	aligned = priv->tewa_watch.aligned;
++	odd_data = priv->tewa_watch.odd_data;
++	odd_raw = priv->tewa_watch.odd_raw;
++	for (q = 5; q <= 7; q++) {
++		u32 base = 0x0800U + (q << 9);
++		void __iomem *cursor = mem + 0x00a0U + q * 4U;
++		u32 off = bcm6856_be32_read(cursor);
++		u32 w1;
++
++		qs[q].prod = priv->tx_c1_prod[q] & 31U;
++		if (off < base || off >= base + 512U || (off & 15U))
++			continue;
++		qs[q].cons = (off - base) >> 4;
++		w1 = bcm6856_be32_read(mem + off);
++		qs[q].valid = !!w1;
++		if (w1)
++			qs[q].dest = bcm6856_be32_read(mem + off + 4U) & 0x3fU;
++		qs[q].stable = off == bcm6856_be32_read(cursor) &&
++			       w1 == bcm6856_be32_read(mem + off);
++	}
++	hc = readb_relaxed(mem + BCM6856_C1_WAN_HOST_CNT + tc);
++	fc = readb_relaxed(mem + BCM6856_C1_WAN_FP_CNT + tc);
++	hw = readb_relaxed(priv->bbh + BCM6856_BBH_WAN_TX_SEQ + tc);
++	spin_unlock_bh(&priv->tx_lock);
++
++	seq_printf(s, "active=1 split=%u tc=%u host=%u fp=%u hw=%u inflight=%u\n",
++		   split, tc, hc, fc, hw, (u8)(hc + fc - hw));
++	seq_printf(s, "paced=1 waits=%llu posts=%llu\n", waits, posts);
++	seq_printf(s, "progress=1 timeouts=%u passive=1\n", timeouts);
++	seq_printf(s, "alignment=1 aligned=%llu odd_data=%llu odd_raw=%llu\n",
++		   aligned, odd_data, odd_raw);
++	for (q = 5; q <= 7; q++)
++		seq_printf(s, "q%u prod=%u cons=%u valid=%u dest=%u stable=%u\n",
++			   q, qs[q].prod, qs[q].cons, qs[q].valid,
++			   qs[q].dest, qs[q].stable);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(bcm6856_c1_tx);
++
+ static int yt8821_dbg_read_ext(struct mii_bus *bus, u16 reg)
+ {
+ 	int ret;
+@@ -432,6 +501,15 @@ static int bcm6856_wan_status_show(struct seq_file *s, void *unused)
+ 		   readl_relaxed(rxw + BCM6856_BBH_RX_MINPKT0),
+ 		   readl_relaxed(rxw + BCM6856_BBH_RX_MAXPKT0),
+ 		   readl_relaxed(rxw + BCM6856_BBH_RX_SOPOFFSET));
++	if (READ_ONCE(priv->tewa_c1_split)) {
++		seq_printf(s, "RX clock: gate=0x%08x sbpmcfg=0x%08x\n",
++			   readl_relaxed(rxw + BCM6856_BBH_RX_CLK_GATE),
++			   readl_relaxed(rxw + BCM6856_BBH_RX_SBPMCFG));
++		if (c.first_nosbpm)
++			seq_printf(s, "RX first NOSBPM: delta=%u accepted=%llu clk=0x%08x en=0x%x bac=%u isr=0x%x\n",
++				   c.first_nosbpm, c.first_inpkt, c.first_clk,
++				   c.first_enable, c.first_bac, c.first_isr);
++	}
+ 	seq_printf(s, "MINPKTSEL=0x%08x/0x%08x MAXPKTSEL=0x%08x/0x%08x\n",
+ 		   readl_relaxed(rxw + BCM6856_BBH_RX_MINPKTSEL0),
+ 		   readl_relaxed(rxw + BCM6856_BBH_RX_MINPKTSEL1),
+@@ -798,6 +876,8 @@ int bcm6856_debug_init(struct bcm6856_xrdp_priv *priv)
+ 				    &bcm6856_sbpm_status_fops);
+ 		debugfs_create_file("ports_status", 0444, priv->dbg_dir, priv,
+ 				    &bcm6856_ports_status_fops);
++		debugfs_create_file("c1_tx", 0400, priv->dbg_dir, priv,
++				    &bcm6856_c1_tx_fops);
+ 		debugfs_create_file("serdes_yt8821", 0444, priv->dbg_dir, priv,
+ 				    &bcm6856_serdes_yt8821_fops);
+ 		debugfs_create_file("runner_status", 0444, priv->dbg_dir, priv,
+diff --git a/target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_xrdp.h b/target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_xrdp.h
+index 7d4c6d2..d678dc0 100644
+--- a/target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_xrdp.h
++++ b/target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_xrdp.h
+@@ -581,6 +581,8 @@ struct bcm6856_pon_bbh_cnts {
+ 	u64 tx_flushpkts;
+ 	u64 tx_lenerr;
+ 	u64 tx_getnextnull;
++	u64 first_inpkt;
++	u32 first_nosbpm, first_clk, first_enable, first_bac, first_isr;
+ };
+ 
+ struct bcm6856_port {
+@@ -613,6 +615,14 @@ struct bcm6856_port {
+ 	struct bcm6856_rxq_stats pon_offload_rx_stats;
+ };
+ 
++struct tewa_tx_watch {
++	u64 packets, waits;
++	u8 host, hw;
++	bool sampled, fired;
++	u32 timeouts;
++	u64 aligned, odd_data, odd_raw;
++};
++
+ struct bcm6856_xrdp_priv {
+ 	struct device *dev;
+ 	struct platform_device *pdev;
+@@ -682,6 +692,9 @@ struct bcm6856_xrdp_priv {
+ 	bool tx_core1_active;		/* Core 1 dedicated 8-queue TX + CNPL QoS */
+ 	bool tewa_c1_split;		/* tx_lock: isolate LAN from EPON head-of-line blocking */
+ 	u32 tewa_data_slot;
++	u64 tewa_waits;
++	u64 tewa_posts;
++	struct tewa_tx_watch tewa_watch;
+ 	void __iomem *tx_c1_mem;
+ 	void __iomem *tx_c1_wakeup;
+ 	u32 tx_c1_prod[BCM6856_TX_C1_NUM_QUEUES];
+diff --git a/target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_xrdp_main.c b/target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_xrdp_main.c
+index aeaad63..ab2027a 100644
+--- a/target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_xrdp_main.c
++++ b/target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/bcm6856_xrdp_main.c
+@@ -2465,6 +2465,7 @@ static bool tewa_pon_backpressure(struct bcm6856_port *port, u8 tc)
+ 
+ 		if (port->tewa_retries < 8)
+ 			port->tewa_retries++;
++		priv->tewa_waits++;
+ 		bcm6856_tx_flush_doorbell_locked(priv);
+ 		netif_stop_queue(port->ndev);
+ 		hrtimer_start(&port->tewa_retry, ns_to_ktime(us * NSEC_PER_USEC),
+@@ -2677,6 +2678,9 @@ static netdev_tx_t bcm6856_ndo_start_xmit(struct sk_buff *skb,
+ 					priv->tx_c1_prod[q] = (sidx + 1U) & 31U;
+ 					if (port->is_pon && priv->tewa_c1_split) {
+ 						priv->tewa_data_slot = 0x0800U + ((u32)q << 9) + (sidx << 4);
++						priv->tewa_posts++;
++						priv->tewa_watch.aligned += align;
++						priv->tewa_watch.odd_data += len & 1U;
+ 					}
+ 					priv->fpm_tx_pkts++;
+ 					priv->tx_doorbell_pending++;
+@@ -2920,6 +2924,9 @@ static netdev_tx_t bcm6856_ndo_start_xmit(struct sk_buff *skb,
+ 		priv->tx_c1_prod[q] = (sidx + 1U) & 31U;
+ 		if (port->is_pon && priv->tewa_c1_split) {
+ 			priv->tewa_data_slot = 0x0800U + ((u32)q << 9) + (sidx << 4);
++			priv->tewa_posts++;
++			priv->tewa_watch.aligned += align;
++			priv->tewa_watch.odd_data += len & 1U;
+ 		}
+ 		priv->sbpm_tx_pkts++;
+ 		priv->tx_doorbell_pending = 0;
+@@ -3170,6 +3177,55 @@ static void bcm6856_port_sync_mib(struct bcm6856_port *port, bool reset_base,
+ 	spin_unlock_irqrestore(&port->mib_lock, flags);
+ }
+ 
++/* Diagnostic only. Require two identical full snapshots and real demand. */
++static bool tewa_stalled(struct tewa_tx_watch *s, u64 packets, u64 waits,
++			 u8 host, u8 fast, u8 hw)
++{
++	u8 pending = (u8)(host + fast - hw);
++	bool same = s->sampled && s->packets == packets &&
++		    s->host == host && s->hw == hw;
++	bool pressure = waits != s->waits;
++
++	if (s->fired) {
++		/* Require more than a FIFO of new traffic and returned credit. */
++		if (hw == s->hw || packets <= s->packets + 5 || pending >= 5)
++			return false;
++		s->fired = false;
++	}
++	s->sampled = pending == 5 && !fast;
++	s->packets = packets;
++	s->waits = waits;
++	s->host = host;
++	s->hw = hw;
++	if (!s->sampled || !same || !pressure)
++		return false;
++	s->fired = true;
++	s->sampled = false;
++	return true;
++}
++
++static void tewa_tx_progress(struct bcm6856_xrdp_priv *priv, u64 packets)
++{
++	struct tewa_tx_watch *s = &priv->tewa_watch;
++	u8 host, fast, hw;
++
++	spin_lock_bh(&priv->tx_lock);
++	if (!priv->tewa_c1_split || !priv->pon_configured || !priv->pon_tx_en ||
++	    !priv->tx_core1_active || !priv->tx_c1_mem || !priv->bbh ||
++	    priv->pon_def_tcont != 0 || priv->tx_pktgen_quiesced ||
++	    READ_ONCE(priv->stopping)) {
++		s->sampled = false;
++		goto out;
++	}
++	host = readb_relaxed(priv->tx_c1_mem + BCM6856_C1_WAN_HOST_CNT);
++	fast = readb_relaxed(priv->tx_c1_mem + BCM6856_C1_WAN_FP_CNT);
++	hw = readb_relaxed(priv->bbh + BCM6856_BBH_WAN_TX_SEQ);
++	if (tewa_stalled(s, packets, priv->tewa_waits, host, fast, hw))
++		s->timeouts++;
++out:
++	spin_unlock_bh(&priv->tx_lock);
++}
++
+ static void bcm6856_mib_work_fn(struct work_struct *work)
+ {
+ 	struct bcm6856_xrdp_priv *priv =
+@@ -3184,10 +3240,14 @@ static void bcm6856_mib_work_fn(struct work_struct *work)
+ 
+ 		if (!port)
+ 			continue;
+-		if (port->is_pon)
+-			bcm6856_pon_sample_bbh_counters(priv, NULL);
+-		else
++		if (port->is_pon) {
++			struct bcm6856_pon_bbh_cnts c;
++
++			bcm6856_pon_sample_bbh_counters(priv, &c);
++			tewa_tx_progress(priv, c.tx_ddrpkt + c.tx_srampkt);
++		} else {
+ 			bcm6856_port_sync_mib(port, false, NULL);
++		}
+ 	}
+ 
+ 	if (!READ_ONCE(priv->stopping))
+@@ -4993,6 +5053,7 @@ static int bcm6856_do_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable
+ 		writel_relaxed((v & ~BIT(BCM6856_DSPTCHR_WAN_VIQ_EXCL)) | wan_mask,
+ 			       disp + BCM6856_DSPTCHR_VQ_EN);
+ 		wmb();
++		dev_info(priv->dev, "TEWA EPON10G XRDP: VIQ6/7 v3 queue+mask config active; upstream 5713092 TX fix (EXCLQCFG=0x100)\n");
+ 	}
+ 
+ 	spin_unlock(&priv->tx_lock);
+@@ -5059,6 +5120,7 @@ static int bcm6856_do_pon_set_link(bool up, u32 speed_mbps)
+ 
+ 	spin_lock_bh(&priv->tx_lock);
+ 	WRITE_ONCE(priv->pon_tx_en, up);
++	priv->tewa_watch.sampled = false;
+ 	bcm6856_pon_tx_cfg_writeb_locked(priv, 7U, up ? 1U : 0U);
+ 	wmb();
+ 	WRITE_ONCE(port->link, up ? 1 : 0);
+@@ -5208,6 +5270,7 @@ static int bcm6856_do_pon_flush_tcont(u8 tcont_q)
+ 	txw = bcm6856_bbh_tx_wan_regs(priv);
+ 
+ 	spin_lock_bh(&priv->tx_lock);
++	priv->tewa_watch.sampled = false;
+ 	/* FLUSHPKTS is Clear-On-Read; fold any prior delta into priv->pon_bbh */
+ 	delta = readl_relaxed(txw + BCM6856_BBH_TX_DBG_FLUSHPKTS);
+ 	if (delta) {
+@@ -5331,6 +5394,8 @@ static int bcm6856_do_pon_xmit_raw(const u8 *data, u32 len, u8 wan_flow, u8 tcon
+ 					priv->tx_c1_prod[q] = (sidx + 1U) & 31U;
+ 					priv->fpm_tx_pkts++;
+ 					priv->pon_tx_raw_pkts++;
++					if (priv->tewa_c1_split)
++						priv->tewa_watch.odd_raw += len & 1U;
+ 					priv->tx_doorbell_pending = 0;
+ 					wmb();
+ 					writel_relaxed(0U, priv->tx_c1_wakeup);
+@@ -5456,6 +5521,7 @@ static void bcm6856_pon_sample_bbh_locked(struct bcm6856_xrdp_priv *priv)
+ 	void __iomem *rxw = bcm6856_bbh_rx_wan_regs(priv);
+ 	void __iomem *txw = bcm6856_bbh_tx_wan_regs(priv);
+ 	struct bcm6856_pon_bbh_cnts *c = &priv->pon_bbh;
++	u32 nosbpm;
+ 
+ 	c->rx_inpkt += readl_relaxed(rxw + BCM6856_BBH_RX_PM_INPKT);
+ 	c->rx_inploam += readl_relaxed(rxw + BCM6856_BBH_RX_PM_INPLOAM);
+@@ -5465,7 +5531,19 @@ static void bcm6856_pon_sample_bbh_locked(struct bcm6856_xrdp_priv *priv)
+ 	c->rx_encrypterror += readl_relaxed(rxw + BCM6856_BBH_RX_PM_ENCRYPTERROR);
+ 	c->rx_dispcong += readl_relaxed(rxw + BCM6856_BBH_RX_PM_DISPCONG);
+ 	c->rx_dispcong_ploam += readl_relaxed(rxw + BCM6856_BBH_RX_PM_DISPCONGPLOAM);
+-	c->rx_nosbpmsbn += readl_relaxed(rxw + BCM6856_BBH_RX_PM_NOSBPMSBN);
++	nosbpm = readl_relaxed(rxw + BCM6856_BBH_RX_PM_NOSBPMSBN);
++	c->rx_nosbpmsbn += nosbpm;
++	/* First affected sampling interval, not an interrupt-time snapshot. */
++	if (unlikely(nosbpm && !c->first_nosbpm && READ_ONCE(priv->tewa_c1_split))) {
++		void __iomem *sbpm = bcm6856_sbpm_regs(priv);
++
++		c->first_nosbpm = nosbpm;
++		c->first_inpkt = c->rx_inpkt;
++		c->first_clk = readl_relaxed(rxw + BCM6856_BBH_RX_CLK_GATE);
++		c->first_enable = readl_relaxed(rxw + BCM6856_BBH_RX_ENABLE);
++		c->first_bac = readl_relaxed(sbpm + BCM6856_SBPM_GL_BAC);
++		c->first_isr = readl_relaxed(sbpm + BCM6856_SBPM_ISR);
++	}
+ 	c->rx_nosbpmsbn_ploam += readl_relaxed(rxw + BCM6856_BBH_RX_PM_NOSBPMSBNPLOAM);
+ 	c->rx_nosdmacd += readl_relaxed(rxw + BCM6856_BBH_RX_PM_NOSDMACD);
+ 	c->rx_nosdmacd_ploam += readl_relaxed(rxw + BCM6856_BBH_RX_PM_NOSDMACDPLOAM);
