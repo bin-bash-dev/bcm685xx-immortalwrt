@@ -301,7 +301,7 @@
 +		writel_relaxed((v & ~BIT(13)) | BIT(6) | BIT(7),
 +			       disp + BCM6856_DSPTCHR_VQ_EN);
 +		wmb();
-+		dev_info(priv->dev, "TEWA EPON10G XRDP: VIQ6/7 v2 queue+mask config active (EXCLQCFG=0x100)\n");
++		dev_info(priv->dev, "TEWA EPON10G XRDP: VIQ6/7 v3 queue+mask config active; upstream 5713092 TX fix (EXCLQCFG=0x100)\n");
 +	}
  
  	spin_unlock(&priv->tx_lock);

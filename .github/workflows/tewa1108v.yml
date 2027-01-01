@@ -17,11 +17,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     env:
-      # Latest crysister upstream including 02a637 hardening (fixes BCM68560 external
-      # abort at 0x80170000 during mode switch / mac_status) and 954e50a LuCI EPON UI.
-      BUILD19_BASE: 4ff17417f298300c48cbbeec7ecbf576cec16f54
-      BCM_FEED: 954e50a4cac85d7bdb25fb094e5a75a2ec9a4713
-      CACHE_GEN: v11-upstream-1
+      # Latest crysister upstream: 5713092 fixes BCM68580/68560 EPON WAN TX reset/sequence
+      # alignment and Ghost Report writebacks; 7d1ccb feed adds RNR EPON Ghost Report
+      # microcode and PON mode_store idempotence / 10G symmetric EPON + CTC OAM fixes.
+      BUILD19_BASE: 5713092dfaddb4d846e81953cef1e2cbc6f3c96c
+      BCM_FEED: 7d1ccb38e2cc72f6b9cc616ba42059486587fadc
+      CACHE_GEN: v12-upstream-1
       CCACHE_MAXSIZE: 2G
       CCACHE_COMPILERCHECK: content
     steps:
@@ -123,15 +124,20 @@ jobs:
           key: tewa-sb-${{ runner.os }}-${{ env.BUILD19_BASE }}-${{ env.BCM_FEED }}-${{ env.CACHE_GEN }}
           restore-keys: |
             tewa-sb-${{ runner.os }}-${{ env.BUILD19_BASE }}-${{ env.BCM_FEED }}-
+            tewa-sb-${{ runner.os }}-4ff17417f298300c48cbbeec7ecbf576cec16f54-954e50a4cac85d7bdb25fb094e5a75a2ec9a4713-
             tewa-sb-${{ runner.os }}-a1bc29f858cd192b5a7485cbc9b2d3dca3bfb7f6-
 
-      - name: Refresh restored toolchain stamps and force-clean patched package
+      - name: Refresh restored toolchain stamps and force-clean changed kernel/packages
         working-directory: openwrt
         run: |
           set -euo pipefail
           echo "staging/build cache-hit flag: ${{ steps.restore-sb.outputs.cache-hit }}" | tee -a "$GITHUB_STEP_SUMMARY"
           python3 scripts/tewa1108v/prep_build_cache.py
+          # A cache snapshot from an older pin may be restored as a fallback. Force
+          # fresh compiles of the changed upstream kernel/XRDP and both feed packages.
+          make target/linux/clean
           make package/feeds/bcm685xx/bcm6856-pon/clean
+          make package/feeds/bcm685xx/bcm6856-rnr-offload/clean
 
       - name: Download and build only ImmortalWrt
         working-directory: openwrt
@@ -216,7 +222,7 @@ jobs:
           vmlinux=(openwrt/build_dir/target-*/linux-*/vmlinux)
           test "${#vmlinux[@]}" -gt 0
           for vm in "${vmlinux[@]}"; do
-            grep -aFq 'TEWA EPON10G XRDP: VIQ6/7 v2 queue+mask config active' "$vm"
+            grep -aFq 'TEWA EPON10G XRDP: VIQ6/7 v3 queue+mask config active; upstream 5713092 TX fix' "$vm"
           done
           userspace=(openwrt/build_dir/target-*/root-*/usr/share/ucode/bcm6856/pon.uc)
           test "${#userspace[@]}" -gt 0

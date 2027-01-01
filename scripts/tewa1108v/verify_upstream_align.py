@@ -32,7 +32,9 @@ def main():
                                 capture_output=True, text=True, check=True).stdout.split()
     assert changed_xr == [f'{xr_dir}/bcm6856_xrdp_main.c'], f'unexpected XRDP changes: {changed_xr}'
     xrdp = read(f'{xr_dir}/bcm6856_xrdp_main.c')
-    assert 'TEWA EPON10G XRDP: VIQ6/7 v2 queue+mask config active' in xrdp
+    assert 'TEWA EPON10G XRDP: VIQ6/7 v3 queue+mask config active; upstream 5713092 TX fix' in xrdp
+    assert 'BCM6856_BBH_TX_WAN_STSRNRCFG_1(i)' in read(f'{xr_dir}/bcm6856_xrdp.h')
+    assert 'BCM6856_BBH_TX_WAN_STSRNRCFG_1(i)' in xrdp
     assert '(v & 0xfff00000U) | (8U << 10) | 0x3ffU' in xrdp
     assert 'BCM6856_DSPTCHR_MASK_MSK_Q(i)' in xrdp
 
@@ -50,17 +52,27 @@ def main():
         f'unexpected feed changes: {changed}'
 
     main_c = read(f'{feed}/bcm6856-pon/kmod/bcm6856_pon_main.c')
-    assert 'pon->soc->soc_id == BCM685XX_PON_SOC_6858' in main_c
-    assert 'pon->soc->soc_id != BCM685XX_PON_SOC_6858' in main_c
+    assert 'if (soc->soc_id == BCM685XX_PON_SOC_6856)' in main_c
+    assert 'if (soc->soc_id == BCM685XX_PON_SOC_6858)' in main_c
     assert 'lbe_active_low=' in main_c and 'los_gpio_is_sd=' in main_c and 'i2c_rx_los_is_sd=' in main_c
 
     epon = read(f'{feed}/bcm6856-pon/kmod/bcm6856_pon_epon.c')
     assert 'rst &= ~epon_rst_xpcstx_bit(pon);' in epon
 
+    rnr_dir = f'{feed}/bcm6856-rnr-offload/runner'
+    for asm_name, markers in (
+            ('rnr_host_bridge.S', ('tx_ring_send_epon_ghost',)),
+            ('rnr_natc_fastpath.S', ('tx_ring_send_epon_ghost',)),
+            ('rnr_worker.S', ('fp_c1_wan_epon_ghost', 'txq_wan_epon_ghost'))):
+        asm = read(f'{rnr_dir}/{asm_name}')
+        for marker in markers:
+            assert marker in asm, f'{asm_name} missing upstream EPON Ghost Report path {marker}'
+        assert 'cmd=0x04' in asm and '0x80000000' in asm, f'{asm_name} missing Ghost Report command/valid bit'
+
     uc = read(f'{feed}/bcm6856-pon/files/usr/share/ucode/bcm6856/pon.uc')
     assert 'keep_synced_auto' not in uc and '--boot-sync' not in uc
 
-    print('[OK] Upstream kernel PON stack & microcode pure; only XRDP EPON10G queue fix and TDMA ucode patch present')
+    print('[OK] Upstream kernel PON stack & RNR Ghost-Report microcode pure; only XRDP EPON10G queue fix and TDMA ucode patch present')
 
 
 if __name__ == '__main__':
