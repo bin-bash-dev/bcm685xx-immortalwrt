@@ -37,6 +37,7 @@ def main():
     assert xrdp.count('u8 q = bcm6856_c1_skb_queue(port, skb);') == 2
     assert 'WRITE_ONCE(priv->tewa_c1_split, tewa_ep10g);' in xrdp
     assert 'tewa_pon_backpressure(port, wan_tcont)' in xrdp
+    assert 'tewa_tx_progress(priv, c.tx_ddrpkt + c.tx_srampkt)' in xrdp
     assert 'bcm6856_c1_tx_show' in read(f'{xr_dir}/bcm6856_debug.c')
     assert 'TEWA EPON10G XRDP: VIQ6/7 v3 queue+mask config active; upstream 5713092 TX fix' in xrdp
     assert 'BCM6856_BBH_TX_WAN_STSRNRCFG_1(i)' in read(f'{xr_dir}/bcm6856_xrdp.h')

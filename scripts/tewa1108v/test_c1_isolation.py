@@ -38,6 +38,12 @@ defines = '\n'.join(line for line in header.splitlines() if re.match(
 functions = function(main, 'bcm6856_classify_tx_queue') + function(main, 'bcm6856_c1_skb_queue')
 for name in ('tewa_pon_busy','tewa_pon_retry','tewa_pon_backpressure'):
     functions += function(main, name)
+functions += function(main,'tewa_stalled')
+watch = header[header.index('struct tewa_tx_watch {'):]
+watch = watch[:watch.index('};')+2]
+recovery = function(main,'tewa_tx_progress')
+assert 'bcm6856_flush_bbh_locked(priv, 0)' in recovery and 'writeb' not in recovery
+assert main.count('txw + BCM6856_BBH_TX_WAN_FLUSH);') == 2
 snapshot = function(debug, 'bcm6856_c1_tx_show')
 assert not re.search(r'write[bwl]|BBH_(?:TX_DBG|RX_PM)', snapshot)
 source = r'''
@@ -48,6 +54,7 @@ source = r'''
 #include <string.h>
 typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32;
 typedef unsigned long long u64;
+''' + watch + r'''
 struct hrtimer { int state; };
 enum hrtimer_restart { INACTIVE };
 #define ETH_HLEN 14
@@ -70,6 +77,7 @@ struct sk_buff { u8 *data; u32 len, headlen, mark, priority; };
 struct bcm6856_xrdp_priv {
     bool tewa_c1_split, tx_core1_active, pon_configured, stopping;
     u32 tewa_data_slot; u64 tewa_waits, tewa_posts; bool tx_pktgen_quiesced;
+    struct tewa_tx_watch tewa_watch;
     u8 *tx_c1_mem, *bbh; u32 tx_c1_prod[8], pon_def_tcont;
 };
 struct bcm6856_port { struct bcm6856_xrdp_priv *priv; bool is_pon, opened;
@@ -154,7 +162,7 @@ int main(void) {
     for (u32 d=0; d<256; ++d) {
         mem[BCM6856_C1_WAN_HOST_CNT]=253; mem[BCM6856_C1_WAN_FP_CNT]=9;
         bbh[BCM6856_BBH_WAN_TX_SEQ]=(u8)(262-d);
-        assert(tewa_pon_busy(&p,0)==(d>0 && d<128));
+        assert(tewa_pon_busy(&p,0)==(d>=5 && d<128));
     }
     bbh[BCM6856_BBH_WAN_TX_SEQ]=1; p.tewa_c1_split=false;
     assert(!tewa_pon_busy(&p,0)); p.tewa_c1_split=true;
@@ -170,6 +178,32 @@ int main(void) {
     pon.opened=true; p.stopping=true; tewa_pon_retry(&pon.tewa_retry); assert(stopped);
     p.stopping=false; bbh[BCM6856_BBH_WAN_TX_SEQ]=6;
     assert(!tewa_pon_backpressure(&pon,0) && !pon.tewa_retries);
+    /* At 1..4 the old all-zero predicate starved the qdisc. */
+    for (int n=1;n<=4;n++) {
+        bbh[BCM6856_BBH_WAN_TX_SEQ]=6-n;
+        assert(!tewa_pon_backpressure(&pon,0));
+    }
+    struct tewa_tx_watch *w=&p.tewa_watch;
+    assert(!tewa_stalled(w,4306,1,210,0,205));
+    assert(!tewa_stalled(w,4306,1,210,0,205)); /* no waiter */
+    assert(tewa_stalled(w,4306,2,210,0,205));
+    assert(!tewa_stalled(w,4306,3,210,0,205));
+    assert(!tewa_stalled(w,4311,4,215,0,210)); /* just returned 5 */
+    assert(!tewa_stalled(w,4313,5,217,0,216));
+    assert(!w->fired);
+    assert(!tewa_stalled(w,4317,6,221,0,216));
+    assert(!tewa_stalled(w,4573,7,221,0,216)); /* 8-bit wrap, full counter changed */
+    assert(!tewa_stalled(w,4573,8,222,0,217));
+    assert(tewa_stalled(w,4573,9,222,0,217));
+    memset(w,0,sizeof(*w));
+    for (u32 n=0;n<256;n++) {
+        assert(!tewa_stalled(w,4558,n,121,85,201)); /* ungoverned fast path */
+        if(n!=5) {
+            assert(!tewa_stalled(w,4558,2*n,121,0,(u8)(121-n)));
+            assert(!tewa_stalled(w,4558,2*n+1,121,0,(u8)(121-n)));
+        }
+    }
+    puts("PASS: nonzero progress, exact 5 with pressure, wrap, rearm and failed-abort lockout");
     puts("PASS: pre-allocation hold and timer, all 256 credit deltas, C1 owner, LAN reuse, shutdown");
     puts("PASS: C1 FPM/SBPM call sites; all 8 classes, ARP/ICMP/SSH/IPv6/VLAN, Q7 raw, cursor bounds and sequence wrap");
     return 0;
