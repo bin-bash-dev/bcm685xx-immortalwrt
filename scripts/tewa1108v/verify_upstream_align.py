@@ -38,11 +38,11 @@ def main():
     assert '(v & 0xfff00000U) | (8U << 10) | 0x3ffU' in xrdp
     assert 'BCM6856_DSPTCHR_MASK_MSK_Q(i)' in xrdp
 
-    # Feed: only the two approved local patches may modify these files; all
-    # other kernel/src/Makefile/RNR microcode files must remain upstream exact.
+    # Only the exact patch targets may differ from the pinned feed.
     feed = 'feeds/bcm685xx'
     git_clean(feed, [
         'bcm6856-pon/src',
+        ':(exclude)bcm6856-pon/src/bcm6856_oam.c',
         'bcm6856-pon/Makefile',
         'bcm6856-rnr-offload',
     ])
@@ -51,6 +51,7 @@ def main():
     expected_changed = sorted([
         'bcm6856-pon/files/usr/share/ucode/bcm6856/pon.uc',
         'bcm6856-pon/kmod/bcm6856_pon_epon.c',
+        'bcm6856-pon/src/bcm6856_oam.c',
     ])
     assert sorted(changed) == expected_changed, f'unexpected feed changes: {changed}'
 
@@ -90,6 +91,16 @@ def main():
     assert 'writel(on_total + 4U, pon->epon_top + LIF_SEC_UP_MPCP_OFF);' in epon
     assert 'TEWA EPON LIF idle timing: burst_on=%u off_idle=0x%08x mpcp_off=%u' in epon
 
+    oam = read(f'{feed}/bcm6856-pon/src/bcm6856_oam.c')
+    for marker in ('tewa_1108v()', 'st->ctc_version == 0x30u',
+                   'body[0] == 0x02u', 'body[2] == 16u',
+                   'reply_slot = ctc_request ? (body[1] ^ 1u) : body[1]',
+                   'st->last_churn_key_idx = reply_slot & 0x01u;',
+                   'pdu[pos++] = reply_slot;', 'ctc30=%u bytes=%u',
+                   'kidx != tx[23] || mode != 3u || klen != 9u',
+                   'mode != 1u || klen != 16u || memcmp(&tx[24], key, 16u)'):
+        assert marker in oam, marker
+
     rnr_dir = f'{feed}/bcm6856-rnr-offload/runner'
     for asm_name, markers in (
             ('rnr_host_bridge.S', ('tx_ring_send_epon_ghost',)),
@@ -103,7 +114,7 @@ def main():
     uc = read(f'{feed}/bcm6856-pon/files/usr/share/ucode/bcm6856/pon.uc')
     assert 'keep_synced_auto' not in uc and '--boot-sync' not in uc
 
-    print('[OK] Upstream RNR Ghost-Report microcode pure; approved patches only: XRDP VIQ6/7 v3, TDMA apply safety, 10G/1G asym discovery timing')
+    print('[OK] Upstream RNR Ghost-Report microcode pure; approved patches only: XRDP VIQ6/7 v3, TDMA apply safety, 10G/1G asym discovery timing, TEWA CTC wire format')
 
 
 if __name__ == '__main__':
