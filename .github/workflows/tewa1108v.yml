@@ -76,7 +76,7 @@ jobs:
           set -euo pipefail
           git apply -p1 --check --whitespace=error scripts/tewa1108v/ep10g-xrdp-viq67.patch
           git apply -p1 --whitespace=error scripts/tewa1108v/ep10g-xrdp-viq67.patch
-          for p in tdma-apply.patch; do
+          for p in tdma-apply.patch epon-asym-discovery-timing.patch; do
             git -C feeds/bcm685xx apply -p3 --check --whitespace=error "$PWD/scripts/tewa1108v/$p"
             git -C feeds/bcm685xx apply -p3 --whitespace=error "$PWD/scripts/tewa1108v/$p"
           done
@@ -133,11 +133,14 @@ jobs:
           set -euo pipefail
           echo "staging/build cache-hit flag: ${{ steps.restore-sb.outputs.cache-hit }}" | tee -a "$GITHUB_STEP_SUMMARY"
           python3 scripts/tewa1108v/prep_build_cache.py
-          # A cache snapshot from an older pin may be restored as a fallback. Force
-          # fresh compiles of the changed upstream kernel/XRDP and both feed packages.
-          make target/linux/clean
+          if [ "${{ steps.restore-sb.outputs.cache-hit }}" != "true" ]; then
+            echo "Cache is not an exact hit for the pinned sources; force-cleaning kernel/XRDP and rnr-offload."
+            make target/linux/clean
+            make package/feeds/bcm685xx/bcm6856-rnr-offload/clean
+          else
+            echo "Exact pinned cache hit: kernel/XRDP and rnr-offload unchanged; rebuilding only the patched PON package."
+          fi
           make package/feeds/bcm685xx/bcm6856-pon/clean
-          make package/feeds/bcm685xx/bcm6856-rnr-offload/clean
 
       - name: Download and build only ImmortalWrt
         working-directory: openwrt
@@ -215,6 +218,7 @@ jobs:
             grep -aFq 'lbe_active_low=' "$mod"
             grep -aFq 'los_gpio_is_sd=' "$mod"
             grep -aFq 'i2c_rx_los_is_sd=' "$mod"
+            grep -aFq 'TEWA EPON10G ASYM discovery: immediate REGISTER_REQ, live MPCP timestamp, full-window slot offset' "$mod"
           done
           sha256sum "${modules[@]}"
           # Anti-stale kernel image guard: our TEWA EPON10G VIQ6/7 queue patch log string must

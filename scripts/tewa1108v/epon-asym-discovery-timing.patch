@@ -1,0 +1,55 @@
+diff --git a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_epon.c b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_epon.c
+index 90f605b..c48a544 100644
+--- a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_epon.c
++++ b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_epon.c
+@@ -1456,10 +1456,49 @@ void bcm6856_pon_epon_rx_frame(struct bcm6856_pon_dev *pon,
+ 				pon->epon_disc_llid_idx = llid_idx;
+ 				pon->epon_disc_g_len = g_len;
+ 				pon->epon_disc_sync_t = sync_t;
+-				if (!READ_ONCE(pon->stopping))
++				if (pon->mac.hw_mode == BCM6856_PON_MODE_EPON_D10G &&
++				    !epon_is_10g_sym(pon)) {
++					/*
++					 * TEWA 10G/1G Asym: stock HandleMpcp queues REGISTER_REQ
++					 * while handling this Discovery GATE, with a live MPCP
++					 * timestamp and a random slot over the full g_len.
++					 * A delayed 50 ms work ran only after the window closed,
++					 * so EPN sent in the next ~2 s window with a stale
++					 * timestamp and the OLT never accepted the request.
++					 */
++					bool skip_backoff = false;
++					u32 slot_tq, slots, gate_off, shift;
++					int tx_ret;
++
++					if (READ_ONCE(pon->stopping))
++						break;
++					if (pon->mac.mpcp_contention_streak >= 3U) {
++						shift = min_t(u32, pon->mac.mpcp_contention_streak - 2U, 3U);
++						if ((get_random_u32() & (BIT(shift) - 1U)) != 0U)
++							skip_backoff = true;
++					}
++					if (!skip_backoff) {
++						dev_info_once(pon->dev,
++							      "TEWA EPON10G ASYM discovery: immediate REGISTER_REQ, live MPCP timestamp, full-window slot offset\n");
++						pon->mac.local_mpcp_tq = readl(pon->epon_top + XIF_MPCP_TIME);
++						slot_tq = 42U + sync_t + 66U;
++						slots = slot_tq ? (g_len / slot_tq) : 0U;
++						gate_off = slots ?
++							(((get_random_u32() % slots) * slot_tq) & 0x0fffU) : 0U;
++						writel(gate_off, pon->epon_top + epn_dn_disc_seed_off(pon));
++						tx_ret = epon_send_register_req(pon, llid_idx, 1U);
++						if (!tx_ret) {
++							pon->mac.mpcp_contention_streak++;
++							if (pon->state == PON_STATE_E1)
++								bcm6856_pon_set_state_locked(pon, PON_STATE_E2,
++											     "mpcp_discovery_req");
++						}
++					}
++				} else if (!READ_ONCE(pon->stopping)) {
+ 					mod_delayed_work(system_wq,
+ 							 &pon->epon_disc_work,
+ 							 msecs_to_jiffies(50));
++				}
+ 			} else if (epon_is_10g_sym(pon) &&
+ 				   !epon_any_llid_registered(pon) &&
+ 				   (disc_info == 0U || (disc_info & 0x0010U))) {

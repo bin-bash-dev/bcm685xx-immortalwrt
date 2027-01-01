@@ -38,18 +38,21 @@ def main():
     assert '(v & 0xfff00000U) | (8U << 10) | 0x3ffU' in xrdp
     assert 'BCM6856_DSPTCHR_MASK_MSK_Q(i)' in xrdp
 
-    # Feed: kernel drivers, src, Runner microcode 100% upstream; ONLY pon.uc patched.
+    # Feed: only the two approved local patches may modify these files; all
+    # other kernel/src/Makefile/RNR microcode files must remain upstream exact.
     feed = 'feeds/bcm685xx'
     git_clean(feed, [
-        'bcm6856-pon/kmod',
         'bcm6856-pon/src',
         'bcm6856-pon/Makefile',
         'bcm6856-rnr-offload',
     ])
     changed = subprocess.run(['git', '-C', feed, 'diff', '--name-only', 'HEAD'],
                              capture_output=True, text=True, check=True).stdout.split()
-    assert changed == ['bcm6856-pon/files/usr/share/ucode/bcm6856/pon.uc'], \
-        f'unexpected feed changes: {changed}'
+    expected_changed = sorted([
+        'bcm6856-pon/files/usr/share/ucode/bcm6856/pon.uc',
+        'bcm6856-pon/kmod/bcm6856_pon_epon.c',
+    ])
+    assert sorted(changed) == expected_changed, f'unexpected feed changes: {changed}'
 
     main_c = read(f'{feed}/bcm6856-pon/kmod/bcm6856_pon_main.c')
     assert 'if (soc->soc_id == BCM685XX_PON_SOC_6856)' in main_c
@@ -58,6 +61,10 @@ def main():
 
     epon = read(f'{feed}/bcm6856-pon/kmod/bcm6856_pon_epon.c')
     assert 'rst &= ~epon_rst_xpcstx_bit(pon);' in epon
+    assert 'TEWA EPON10G ASYM discovery: immediate REGISTER_REQ, live MPCP timestamp, full-window slot offset' in epon
+    assert 'slot_tq = 42U + sync_t + 66U;' in epon
+    assert '(((get_random_u32() % slots) * slot_tq) & 0x0fffU) : 0U;' in epon
+    assert 'pon->mac.local_mpcp_tq = readl(pon->epon_top + XIF_MPCP_TIME);' in epon
 
     rnr_dir = f'{feed}/bcm6856-rnr-offload/runner'
     for asm_name, markers in (
@@ -72,7 +79,7 @@ def main():
     uc = read(f'{feed}/bcm6856-pon/files/usr/share/ucode/bcm6856/pon.uc')
     assert 'keep_synced_auto' not in uc and '--boot-sync' not in uc
 
-    print('[OK] Upstream kernel PON stack & RNR Ghost-Report microcode pure; only XRDP EPON10G queue fix and TDMA ucode patch present')
+    print('[OK] Upstream RNR Ghost-Report microcode pure; approved patches only: XRDP VIQ6/7 v3, TDMA apply safety, 10G/1G asym discovery timing')
 
 
 if __name__ == '__main__':
