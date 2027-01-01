@@ -5,6 +5,9 @@ import sys
 text = Path(sys.argv[1]).read_text()
 
 required = [
+    "let sn_unchanged = opt == 'serial_number' && val != '' &&",
+    "val === read_str(SYS_PON + '/serial_number');",
+    "let wr = sn_unchanged ? true : write_sysfs_if_present(opt, val);",
     "function wait_for_tdma_ready()",
     "for (let attempt = 0; attempt < 50; attempt++)",
     "if (stable >= 3)",

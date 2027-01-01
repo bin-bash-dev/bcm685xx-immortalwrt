@@ -63,7 +63,26 @@ def main():
     assert 'rst &= ~epon_rst_xpcstx_bit(pon);' in epon
     assert 'TEWA EPON10G ASYM discovery: immediate REGISTER_REQ, live MPCP timestamp, full-window slot offset' in epon
     assert 'slot_tq = 42U + sync_t + 66U;' in epon
-    assert '(((get_random_u32() % slots) * slot_tq) & 0x0fffU) : 0U;' in epon
+    assert 'gate_off = ((get_random_u32() % slots) * slot_tq) & 0x0fffU;' in epon
+    body = epon.split('static void epon_queue_discovery_locked(', 1)[1].split('\n}', 1)[0]
+    calls = ' '.join(epon.split())
+    assert calls.count('epon_send_register_req(pon,') == 2
+    assert calls.count('epon_send_register_req(pon, llid_idx, 1U)') == 1
+    assert calls.count('epon_send_register_req(pon, llid_idx, MPCP_REG_FLAG_DEREG)') == 1
+    assert 'epon_queue_discovery_locked(pon, get_unaligned_be32(data + 21));' in epon
+    assert 'epon_queue_discovery_locked(pon, 0);' in epon
+    assert 'len < 29U || g_len < 108U + sync_t' in epon
+    seed = body.index('writel(gate_off,')
+    for condition in ('pon->stopping', '!epon_regs_safe(pon)', '!pon->mac.hw_active',
+                      'pon->bob.los', 'pon->o7_emergency_stop', '!pon->laser_tx_allow',
+                      'pon->mac.laser_inhibit_mask', 'pon->mac.llid_registered[llid_idx]',
+                      '!epon_subblock_ready(pon, EPON_RST_EPN_N)',
+                      '!(l2e & BIT(llid_idx)) || !(l1s & BIT(llid_idx))',
+                      '!slots || !epon_subblock_ready(pon, epon_rst_xif_bit(pon) | EPON_RST_LIF_N)'):
+        assert 'return;' in body[body.index(condition):seed], condition
+    assert seed < body.index('epon_send_register_req(pon,')
+    assert 'TEWA EPON egress: epn=' in epon and 'TEWA EPON discovery busy:' in epon
+    assert 'if (tewa_asym(pon) && epon_subblock_ready(pon, EPON_RST_LIF_N))' in epon
     assert 'pon->mac.local_mpcp_tq = readl(pon->epon_top + XIF_MPCP_TIME);' in epon
     assert '#define LIF_FEC_INIT_IDLE\t\t(LIF_OFF + 0x09cU)' in epon
     assert 'writel((on_total << 16) | (off_tq | 0x80U),' in epon

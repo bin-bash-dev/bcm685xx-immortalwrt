@@ -1,8 +1,8 @@
-diff --git a/bcm6856-pon/kmod/bcm6856_pon_epon.c b/bcm6856-pon/kmod/bcm6856_pon_epon.c
-index 90f605b..48a2206 100644
---- a/bcm6856-pon/kmod/bcm6856_pon_epon.c
-+++ b/bcm6856-pon/kmod/bcm6856_pon_epon.c
-@@ -194,6 +194,7 @@ static inline u32 epon_rst_xpcsrx_bit(const struct bcm6856_pon_dev *pon)
+diff --git a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_epon.c b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_epon.c
+index 90f605b..b3278ec 100644
+--- a/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_epon.c
++++ b/feeds/bcm685xx/bcm6856-pon/kmod/bcm6856_pon_epon.c
+@@ -194,12 +194,15 @@ static inline u32 epon_rst_xpcsrx_bit(const struct bcm6856_pon_dev *pon)
  #define LIF_MPCP_TIME			(LIF_OFF + 0x08cU)
  #define LIF_LASER_ON_DELTA		(LIF_OFF + 0x094U)
  #define LIF_LASER_OFF_IDLE		(LIF_OFF + 0x098U)
@@ -10,23 +10,41 @@ index 90f605b..48a2206 100644
  #define LIF_SEC_UP_MPCP_OFF		(LIF_OFF + 0x0b4U)
  #define LIF_FEC_PER_LLID		(LIF_OFF + 0x0b8U)
  #define LIF_RX_LINE_CODE_ERR		(LIF_OFF + 0x0bcU)
-@@ -566,12 +567,27 @@ static void epon_set_idle_overhead(struct bcm6856_pon_dev *pon, u16 sync_tq,
+ #define LIF_RX_AGG_ERR_BYTES		(LIF_OFF + 0x0ecU)
+ #define LIF_RX_AGG_COR_BLKS		(LIF_OFF + 0x0f8U)
+ #define LIF_RX_AGG_UNCOR_BLKS		(LIF_OFF + 0x0fcU)
++#define LIF_TX_PKT_CNT			(LIF_OFF + 0x108U)
++#define LIF_TX_MPCP_PKT_CNT		(LIF_OFF + 0x124U)
+ 
+ /* XIF (+0x2800) */
+ #define XIF_CTL				(XIF_OFF + 0x000U)
+@@ -348,6 +351,13 @@ static inline bool epon_is_10g_sym(const struct bcm6856_pon_dev *pon)
+ 	       pon_epon_10g_is_sym(pon);
+ }
+ 
++static bool tewa_asym(const struct bcm6856_pon_dev *pon)
++{
++	return pon->soc && pon->soc->soc_id == BCM685XX_PON_SOC_6856 &&
++	       pon->mac.hw_mode == BCM6856_PON_MODE_EPON_D10G &&
++	       !epon_is_10g_sym(pon);
++}
++
+ /*
+  * BCM68580 (original 32-LLID contiguous EPN) verified register offsets
+  * relative to BCM68560 (8-LLID base + 24-LLID extension):
+@@ -566,12 +576,23 @@ static void epon_set_idle_overhead(struct bcm6856_pon_dev *pon, u16 sync_tq,
  	u32 ovr = (on_total + off_tq + (epon_is_10g_sym(pon) ? 2U : 0U) +
  		   fec_pad) & 0xffffU;
  
 -	if (epon_is_10g_sym(pon) &&
-+	if (pon->mac.hw_mode == BCM6856_PON_MODE_EPON_D10G &&
++	if ((epon_is_10g_sym(pon) || tewa_asym(pon)) &&
  	    epon_subblock_ready(pon, epon_rst_xif_bit(pon))) {
  		writel(on_total,
  		       pon->epon_top + (is_non_disc ? XIF_GNT_OVERHEAD :
  						      XIF_DISCOVER_OVERHEAD));
  	}
-+	/* Stock PonMgrSetIdleTime calls XifSet*IdleTime and LifSetIdleTime
-+	 * for every EPON rate, including 10G/1G asymmetric.  These LIF values
-+	 * are not fixed 32/36: pack burst_on (= laser_on + sync_tq) into
-+	 * LASER_OFF_IDLE's upper half, write burst_on to FEC_INIT_IDLE, and
-+	 * write burst_on + 4 to SEC_UP_MPCP_OFF. */
-+	if (epon_subblock_ready(pon, EPON_RST_LIF_N)) {
++	/* Stock PonMgrSetIdleTime also updates the upstream LIF on 10G/1G. */
++	if (tewa_asym(pon) && epon_subblock_ready(pon, EPON_RST_LIF_N)) {
 +		writel((on_total << 16) | (off_tq | 0x80U),
 +		       pon->epon_top + LIF_LASER_OFF_IDLE);
 +		writel(on_total, pon->epon_top + LIF_FEC_INIT_IDLE);
@@ -39,7 +57,7 @@ index 90f605b..48a2206 100644
  
  	if (epon_subblock_ready(pon, EPON_RST_EPN_N)) {
  		writel((up_ts << 16) | up_ts,
-@@ -931,12 +947,6 @@ static void epon_init_lif(struct bcm6856_pon_dev *pon, bool is_10g_asym)
+@@ -931,11 +952,12 @@ static void epon_init_lif(struct bcm6856_pon_dev *pon, bool is_10g_asym)
  	       pon->epon_top + LIF_FEC_CONTROL);
  	writel(0U, pon->epon_top + LIF_FEC_PER_LLID);
  
@@ -48,82 +66,197 @@ index 90f605b..48a2206 100644
 -	writel((32U << 16) | (32U | 0x80U),
 -	       pon->epon_top + LIF_LASER_OFF_IDLE);
 -	writel(36U, pon->epon_top + LIF_SEC_UP_MPCP_OFF);
--
++	if (!tewa_asym(pon)) {
++		writel(32U, pon->epon_top + LIF_LASER_ON_DELTA);
++		writel((32U << 16) | (32U | 0x80U),
++		       pon->epon_top + LIF_LASER_OFF_IDLE);
++		writel(36U, pon->epon_top + LIF_SEC_UP_MPCP_OFF);
++	}
+ 
  	/* Release security sub-block resets; never encrypt MPCP/OAM */
  	writel(LIF_SEC_UPRSTN_PRE | LIF_SEC_DNRSTN_PRE |
- 	       LIF_SEC_DIS_MPCP_ENC | LIF_SEC_DIS_OAM_ENC | (6U << 4),
-@@ -1115,10 +1125,8 @@ int bcm6856_pon_epon_init(struct bcm6856_pon_dev *pon,
+@@ -1115,7 +1137,7 @@ int bcm6856_pon_epon_init(struct bcm6856_pon_dev *pon,
  	if (is_10g)
  		epon_init_xif_xpcsrx(pon, is_10g_sym);
  
 -	if (is_10g_sym) {
--		epon_set_idle_overhead(pon, 32U, 32U, 32U, false);
--		epon_set_idle_overhead(pon, 32U, 32U, 32U, true);
--	}
-+	epon_set_idle_overhead(pon, 32U, 32U, 32U, false);
-+	epon_set_idle_overhead(pon, 32U, 32U, 32U, true);
++	if (is_10g_sym || tewa_asym(pon)) {
+ 		epon_set_idle_overhead(pon, 32U, 32U, 32U, false);
+ 		epon_set_idle_overhead(pon, 32U, 32U, 32U, true);
+ 	}
+@@ -1284,73 +1306,81 @@ static void epon_soft_reset_llid_locked(struct bcm6856_pon_dev *pon,
+ 	}
+ }
  
- 	/*
- 	 * Release EPN L2/L1 queues, upstream, and grant scheduler ONLY after
-@@ -1440,9 +1448,7 @@ void bcm6856_pon_epon_rx_frame(struct bcm6856_pon_dev *pon,
+-void bcm6856_pon_epon_disc_work_fn(struct work_struct *work)
++/* Both the RX worker and the delayed worker hold pon->lock. */
++static void epon_queue_discovery_locked(struct bcm6856_pon_dev *pon, u32 start_tq)
+ {
+-	struct bcm6856_pon_dev *pon =
+-		container_of(work, struct bcm6856_pon_dev, epon_disc_work.work);
+-	u8 llid_idx;
+-	u16 g_len, sync_t;
+-	bool skip_backoff = false;
++	u8 llid_idx = pon->epon_disc_llid_idx;
++	u32 gate_off, l1s, l2e;
++	u16 g_len = pon->epon_disc_g_len;
++	u16 sync_t = pon->epon_disc_sync_t ?: 32U;
++	bool asym = tewa_asym(pon);
+ 
+-	mutex_lock(&pon->lock);
+ 	if (pon->stopping || !epon_regs_safe(pon) || !pon->mac.hw_active ||
+ 	    pon->bob.los || pon->o7_emergency_stop ||
+ 	    !pon->laser_tx_allow || pon->mac.laser_inhibit_mask)
+-		goto out;
+-
+-	llid_idx = pon->epon_disc_llid_idx;
++		return;
+ 	if (llid_idx >= BCM6856_MAX_LLIDS || pon->mac.llid_registered[llid_idx])
+-		goto out;
+-
++		return;
+ 	if (!epon_subblock_ready(pon, EPON_RST_EPN_N))
+-		goto out;
+-
+-	/* Only pre-queue when BOTH EPN L1S and L2S queues are empty (no stacking) */
+-	{
+-		u32 l2e = readl(pon->epon_top + epn_l2s_que_empty_off(pon));
+-		u32 l1s = readl(pon->epon_top + epn_l1s_que_empty_off(pon));
++		return;
+ 
+-		if (!(l2e & BIT(llid_idx)) || !(l1s & BIT(llid_idx)))
+-			goto out;
++	/* Never overwrite the seed or stack another PD behind an unsent request. */
++	l2e = readl(pon->epon_top + epn_l2s_que_empty_off(pon));
++	l1s = readl(pon->epon_top + epn_l1s_que_empty_off(pon));
++	if (!(l2e & BIT(llid_idx)) || !(l1s & BIT(llid_idx))) {
++		dev_warn_ratelimited(pon->dev,
++			"TEWA EPON discovery busy: q=%u l1=%08x l2=%08x\n",
++			llid_idx, l1s, l2e);
++		return;
+ 	}
+ 
+-	/* IEEE 802.3 MPCP contention backoff after 3+ unanswered attempts */
+ 	if (pon->mac.mpcp_contention_streak >= 3U) {
+ 		u32 shift = min_t(u32, pon->mac.mpcp_contention_streak - 2U, 3U);
+ 
+-		if ((get_random_u32() & (BIT(shift) - 1U)) != 0U)
+-			skip_backoff = true;
++		if (get_random_u32() & (BIT(shift) - 1U))
++			return;
+ 	}
+-	if (skip_backoff)
+-		goto out;
+ 
+-	/*
+-	 * Randomize IEEE 802.3av discovery slot offset inside g_len while
+-	 * staying strictly below EPN_GNT_TIME_START_DELTA (1000 TQ) so EPN
+-	 * never aborts the shifted grant with EPN_GNT_FAR / INTDNOUTOFORDER.
+-	 */
+-	g_len = pon->epon_disc_g_len;
+-	sync_t = pon->epon_disc_sync_t ? pon->epon_disc_sync_t : 32U;
+-	{
++	if (asym) {
++		u32 slot_tq = 42U + sync_t + 66U;
++		u32 slots = g_len / slot_tq;
++
++		if (!slots || !epon_subblock_ready(pon, epon_rst_xif_bit(pon) | EPON_RST_LIF_N))
++			return;
++		gate_off = ((get_random_u32() % slots) * slot_tq) & 0x0fffU;
++		pon->mac.local_mpcp_tq = readl(pon->epon_top + XIF_MPCP_TIME);
++	} else {
+ 		u32 slot_tq = (epon_is_10g_sym(pon) ? 13U : 42U) + sync_t + 66U;
+ 		u32 ovr = 32U + sync_t + 32U + (epon_is_10g_sym(pon) ? 2U : 0U);
+ 		u32 avail = (g_len > ovr + 42U) ? (g_len - ovr - 42U) : 0U;
+ 		u32 max_off = min_t(u32, avail, 256U);
+ 		u32 n_slots = (slot_tq && max_off >= slot_tq) ? (max_off / slot_tq) : 1U;
+-		u32 gate_off = (pon->mac.mpcp_contention_streak < 2U) ? 0U :
+-			       (((get_random_u32() % n_slots) * slot_tq) & 0x0fffU);
+-		int tx_ret;
+-
+-		writel(gate_off, pon->epon_top + epn_dn_disc_seed_off(pon));
+-		tx_ret = epon_send_register_req(pon, llid_idx, 1U);
+-		if (!tx_ret) {
+-			pon->mac.mpcp_contention_streak++;
+-			if (pon->state == PON_STATE_E1)
+-				bcm6856_pon_set_state_locked(pon, PON_STATE_E2,
+-							     "mpcp_discovery_req");
+-		}
++		gate_off = (pon->mac.mpcp_contention_streak < 2U) ? 0U :
++			   (((get_random_u32() % n_slots) * slot_tq) & 0x0fffU);
++	}
++
++	writel(gate_off, pon->epon_top + epn_dn_disc_seed_off(pon));
++	if (epon_send_register_req(pon, llid_idx, 1U))
++		return;
++	pon->mac.mpcp_contention_streak++;
++	if (pon->state == PON_STATE_E1)
++		bcm6856_pon_set_state_locked(pon, PON_STATE_E2, "mpcp_discovery_req");
++	if (asym && pon->tx_mpcp <= 5U) {
++		dev_info_once(pon->dev,
++			"TEWA EPON10G ASYM discovery: immediate REGISTER_REQ, live MPCP timestamp, full-window slot offset\n");
++		dev_info(pon->dev, "TEWA EPON window: q=%u lead_tq=%d length=%u sync=%u seed=%u\n",
++			 llid_idx, (s32)(start_tq - pon->mac.local_mpcp_tq),
++			 g_len, sync_t, gate_off);
+ 	}
+-out:
++}
++
++void bcm6856_pon_epon_disc_work_fn(struct work_struct *work)
++{
++	struct bcm6856_pon_dev *pon =
++		container_of(work, struct bcm6856_pon_dev, epon_disc_work.work);
++
++	mutex_lock(&pon->lock);
++	epon_queue_discovery_locked(pon, 0);
+ 	mutex_unlock(&pon->lock);
+ }
+ 
+@@ -1440,23 +1470,16 @@ void bcm6856_pon_epon_rx_frame(struct bcm6856_pon_dev *pon,
  					get_unaligned_be16(data + 25) : 0U;
  
  				pon->mac.epon_1g_disc_only_cnt = 0;
 -				if (epon_is_10g_sym(pon))
 -					epon_set_idle_overhead(pon, sync_t, 32U,
 -							       32U, false);
-+				epon_set_idle_overhead(pon, sync_t, 32U, 32U, false);
- 
- 				/*
- 				 * Pre-queue REGISTER_REQ 50 ms AFTER this
-@@ -1456,10 +1462,49 @@ void bcm6856_pon_epon_rx_frame(struct bcm6856_pon_dev *pon,
+-
+-				/*
+-				 * Pre-queue REGISTER_REQ 50 ms AFTER this
+-				 * Discovery GATE closes so it is ALREADY
+-				 * resident in EPN Queue 0 when the NEXT
+-				 * Discovery GATE opens (0 us SW latency ->
+-				 * eliminates EPN INTUPTARDYPACKET and XIF
+-				 * NEGTIMEINT!), while also giving OLT 50 ms to
+-				 * reply with REGISTER before we re-arm.
+-				 */
++				if (tewa_asym(pon) && (len < 29U || g_len < 108U + sync_t))
++					break;
++				if (epon_is_10g_sym(pon) || tewa_asym(pon))
++					epon_set_idle_overhead(pon, sync_t, 32U, 32U, false);
  				pon->epon_disc_llid_idx = llid_idx;
  				pon->epon_disc_g_len = g_len;
  				pon->epon_disc_sync_t = sync_t;
 -				if (!READ_ONCE(pon->stopping))
-+				if (pon->mac.hw_mode == BCM6856_PON_MODE_EPON_D10G &&
-+				    !epon_is_10g_sym(pon)) {
-+					/*
-+					 * TEWA 10G/1G Asym: stock HandleMpcp queues REGISTER_REQ
-+					 * while handling this Discovery GATE, with a live MPCP
-+					 * timestamp and a random slot over the full g_len.
-+					 * A delayed 50 ms work ran only after the window closed,
-+					 * so EPN sent in the next ~2 s window with a stale
-+					 * timestamp and the OLT never accepted the request.
-+					 */
-+					bool skip_backoff = false;
-+					u32 slot_tq, slots, gate_off, shift;
-+					int tx_ret;
-+
-+					if (READ_ONCE(pon->stopping))
-+						break;
-+					if (pon->mac.mpcp_contention_streak >= 3U) {
-+						shift = min_t(u32, pon->mac.mpcp_contention_streak - 2U, 3U);
-+						if ((get_random_u32() & (BIT(shift) - 1U)) != 0U)
-+							skip_backoff = true;
-+					}
-+					if (!skip_backoff) {
-+						dev_info_once(pon->dev,
-+							      "TEWA EPON10G ASYM discovery: immediate REGISTER_REQ, live MPCP timestamp, full-window slot offset\n");
-+						pon->mac.local_mpcp_tq = readl(pon->epon_top + XIF_MPCP_TIME);
-+						slot_tq = 42U + sync_t + 66U;
-+						slots = slot_tq ? (g_len / slot_tq) : 0U;
-+						gate_off = slots ?
-+							(((get_random_u32() % slots) * slot_tq) & 0x0fffU) : 0U;
-+						writel(gate_off, pon->epon_top + epn_dn_disc_seed_off(pon));
-+						tx_ret = epon_send_register_req(pon, llid_idx, 1U);
-+						if (!tx_ret) {
-+							pon->mac.mpcp_contention_streak++;
-+							if (pon->state == PON_STATE_E1)
-+								bcm6856_pon_set_state_locked(pon, PON_STATE_E2,
-+											     "mpcp_discovery_req");
-+						}
-+					}
-+				} else if (!READ_ONCE(pon->stopping)) {
++				if (tewa_asym(pon))
++					epon_queue_discovery_locked(pon, get_unaligned_be32(data + 21));
++				else if (!READ_ONCE(pon->stopping))
  					mod_delayed_work(system_wq,
  							 &pon->epon_disc_work,
  							 msecs_to_jiffies(50));
-+				}
- 			} else if (epon_is_10g_sym(pon) &&
- 				   !epon_any_llid_registered(pon) &&
- 				   (disc_info == 0U || (disc_info & 0x0010U))) {
+@@ -1685,6 +1708,16 @@ void bcm6856_pon_epon_read_counters(struct bcm6856_pon_dev *pon)
+ 		epon_epn_read_stat(pon, 1, 15, &f1);
+ 		epon_epn_read_stat(pon, 1, 16, &f2);
+ 		pon->mac.epon_tx_frames += (u64)f0 + f1 + f2;
++		/* Probe the next MAC stage only on the first discovery frames. */
++		if ((f0 || f1 || f2) && pon->mac.epon_tx_frames <= 5U &&
++		    tewa_asym(pon) && !epon_any_llid_registered(pon) &&
++		    epon_subblock_ready(pon, EPON_RST_LIF_N)) {
++			u32 packets = readl(pon->epon_top + LIF_TX_PKT_CNT);
++			u32 mpcp = readl(pon->epon_top + LIF_TX_MPCP_PKT_CNT);
++
++			dev_info(pon->dev, "TEWA EPON egress: epn=%llu lif_pkts=%u lif_mpcp=%u\n",
++				 pon->mac.epon_tx_frames, packets, mpcp);
++		}
+ 	}
+ 
+ 	/* 10G XPCSRX RS-FEC(255,223) & 64b/66b counters */
