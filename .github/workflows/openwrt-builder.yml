@@ -16,6 +16,7 @@ on:
     branches:
       - '**'
       - '!master'
+      - '!tewa/1108v-single-split'
   repository_dispatch:
   workflow_dispatch:
     inputs:

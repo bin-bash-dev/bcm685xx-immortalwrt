@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/master'
+    if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/tewa/1108v-single-split'
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     env:
@@ -22,7 +22,7 @@ jobs:
       # microcode and PON mode_store idempotence / 10G symmetric EPON + CTC OAM fixes.
       BUILD19_BASE: 5713092dfaddb4d846e81953cef1e2cbc6f3c96c
       BCM_FEED: 7d1ccb38e2cc72f6b9cc616ba42059486587fadc
-      CACHE_GEN: v12-upstream-1
+      CACHE_GEN: v13-single-split-1
       CCACHE_MAXSIZE: 2G
       CCACHE_COMPILERCHECK: content
     steps:
@@ -48,10 +48,24 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
             gettext git libncurses-dev libssl-dev python3-setuptools python3-dev \
-            python3-pyelftools rsync swig unzip zlib1g-dev file wget zstd time \
+            python3-pyelftools python3-yaml rsync swig unzip zlib1g-dev file wget zstd time \
             ccache jq device-tree-compiler libelf-dev pkg-config cmake ninja-build
           sudo apt-get clean
           df -h .
+
+      - name: Test service, permissions, failure handling and storage limits
+        run: |
+          set -euo pipefail
+          P="$GITHUB_WORKSPACE/overlay/scripts/tewa1108v"
+          python3 -B "$P/test_firmware.py" -v
+          (cd "$P/split" && python3 -B -m unittest discover -v && node test_luci.js)
+          python3 -B "$P/stage_firmware.py" openwrt
+          sh -n openwrt/files/lib/preinit/79_ubi_rootfs_data
+          sh -n openwrt/files/lib/upgrade/nand.sh
+          mkdir "$RUNNER_TEMP/split-stage"
+          sh "$P/split/install.sh" --stage "$RUNNER_TEMP/split-stage"
+          test -x "$RUNNER_TEMP/split-stage/usr/libexec/rpcd/tewa.sources"
+          test "$(stat -c %a "$RUNNER_TEMP/split-stage/etc/config/tewa_center")" = 600
 
       - name: Resolve pinned crysister feeds
         run: |
@@ -95,7 +109,30 @@ jobs:
 
           cp configs/bcm685xx.config .config
           printf '\nCONFIG_PACKAGE_ppp=y\nCONFIG_PACKAGE_ppp-mod-pppoe=y\nCONFIG_PACKAGE_luci-proto-ppp=y\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n# CONFIG_AUTOREBUILD is not set\n' >> .config
+          # Preserve odhcpd ownership of RA and DHCPv6. No implicit gateway or Tailscale authorization.
+          sed -i '/^CONFIG_PACKAGE_dnsmasq=y$/d; /^# CONFIG_PACKAGE_dnsmasq-full is not set$/d' .config
+          printf '%s\n' '# CONFIG_PACKAGE_dnsmasq is not set' >> .config
+          echo 'CONFIG_PACKAGE_tewa1108v-center=y' >> .config
+          echo 'CONFIG_PACKAGE_dnsmasq-full=y' >> .config
+          echo 'CONFIG_PACKAGE_kmod-nft-tproxy=y' >> .config
+          echo 'CONFIG_PACKAGE_kmod-nft-socket=y' >> .config
+          echo 'CONFIG_PACKAGE_kmod-nf-tproxy=y' >> .config
+          echo 'CONFIG_PACKAGE_kmod-nf-socket=y' >> .config
+          echo 'CONFIG_PACKAGE_flock=y' >> .config
+          echo 'CONFIG_PACKAGE_tailscale=y' >> .config
+          echo 'CONFIG_PACKAGE_openssh-sftp-server=y' >> .config
+          echo 'CONFIG_PACKAGE_zram-swap=y' >> .config
+          echo 'CONFIG_PACKAGE_kmod-zram=y' >> .config
+          echo 'CONFIG_PACKAGE_odhcpd-ipv6only=y' >> .config
+          echo 'CONFIG_PACKAGE_dnsmasq_full_nftset=y' >> .config
+          echo 'CONFIG_PACKAGE_dnsmasq_full_conntrack=y' >> .config
+          echo '# CONFIG_PACKAGE_dnsmasq_full_dhcpv6 is not set' >> .config
           make defconfig
+          for pkg in tewa1108v-center dnsmasq-full kmod-nft-tproxy kmod-nft-socket kmod-nf-tproxy kmod-nf-socket kmod-tun flock ip-full tailscale openssh-sftp-server zram-swap kmod-zram odhcpd-ipv6only; do
+            grep -Fx "CONFIG_PACKAGE_$pkg=y" .config
+          done
+          if grep -Fxq 'CONFIG_PACKAGE_dnsmasq=y' .config; then exit 1; fi
+          grep -Fx 'CONFIG_PACKAGE_dnsmasq_full_nftset=y' .config
           for line in 'CONFIG_DEVEL=y' 'CONFIG_CCACHE=y' '# CONFIG_AUTOREBUILD is not set' \
                       'CONFIG_PACKAGE_ppp=y' 'CONFIG_PACKAGE_ppp-mod-pppoe=y' 'CONFIG_PACKAGE_luci-proto-ppp=y'; do
             grep -Fx "$line" .config
@@ -128,7 +165,7 @@ jobs:
           path: |
             openwrt/staging_dir
             openwrt/build_dir
-          key: tewa-sb-${{ runner.os }}-${{ env.BUILD19_BASE }}-${{ env.BCM_FEED }}-${{ env.CACHE_GEN }}-${{ hashFiles('openwrt/scripts/tewa1108v/*.patch') }}
+          key: tewa-sb-${{ runner.os }}-${{ env.BUILD19_BASE }}-${{ env.BCM_FEED }}-${{ env.CACHE_GEN }}-${{ hashFiles('openwrt/scripts/tewa1108v/*.patch', 'openwrt/.config', 'overlay/scripts/tewa1108v/split/**', 'overlay/scripts/tewa1108v/storage/**', 'overlay/scripts/tewa1108v/stage_firmware.py') }}
           restore-keys: |
             tewa-sb-${{ runner.os }}-${{ env.BUILD19_BASE }}-${{ env.BCM_FEED }}-
             tewa-sb-${{ runner.os }}-4ff17417f298300c48cbbeec7ecbf576cec16f54-954e50a4cac85d7bdb25fb094e5a75a2ec9a4713-
@@ -148,6 +185,7 @@ jobs:
             echo "Exact pinned cache hit: kernel/XRDP and rnr-offload unchanged; rebuilding only the patched PON package."
           fi
           make package/feeds/bcm685xx/bcm6856-pon/clean
+          make package/tewa1108v-center/clean
 
       - name: Download and build only ImmortalWrt
         working-directory: openwrt
@@ -202,7 +240,7 @@ jobs:
           path: |
             openwrt/staging_dir
             openwrt/build_dir
-          key: tewa-sb-${{ runner.os }}-${{ env.BUILD19_BASE }}-${{ env.BCM_FEED }}-${{ env.CACHE_GEN }}-${{ hashFiles('openwrt/scripts/tewa1108v/*.patch') }}
+          key: tewa-sb-${{ runner.os }}-${{ env.BUILD19_BASE }}-${{ env.BCM_FEED }}-${{ env.CACHE_GEN }}-${{ hashFiles('openwrt/scripts/tewa1108v/*.patch', 'openwrt/.config', 'overlay/scripts/tewa1108v/split/**', 'overlay/scripts/tewa1108v/storage/**', 'overlay/scripts/tewa1108v/stage_firmware.py') }}
 
       - name: Upload build outputs before strict Verify
         if: success()
@@ -259,6 +297,13 @@ jobs:
             cmp -s "$uc_src" "$uc"
           done
           sha256sum "${userspace[0]}"
+          for root in openwrt/build_dir/target-*/root-*; do
+            [ -f "$root/etc/config/tewa_center" ] || continue
+            test -x "$root/usr/libexec/rpcd/tewa.sources"
+            test -x "$root/usr/sbin/tewa-health"
+            test -x "$root/etc/init.d/tewa-center"
+            test ! -e "$root/usr/libexec/tewa-cores/mihomo"
+          done
           cd openwrt/bin/targets/bcmbca/generic
           ram=(*tianyi_tewa_1108v-initramfs-recovery.itb)
           sys=(*tianyi_tewa_1108v-squashfs-sysupgrade.itb)
@@ -269,7 +314,11 @@ jobs:
             test "$(stat -c %s "$image")" -lt 100000000
           done
           ls -lh "${ram[0]}" "${sys[0]}"
-          test "$(stat -c %s "${sys[0]}")" -lt 60000000
+          # Reserve at least 64 complete usable blocks for the first dual-layout flash.
+          test "$(stat -c %s "${sys[0]}")" -le $((236 * 126976))
+          for package in tewa1108v-center dnsmasq-full kmod-nft-tproxy kmod-nft-socket kmod-nf-tproxy kmod-nf-socket kmod-tun flock ip-full tailscale openssh-sftp-server zram-swap kmod-zram odhcpd-ipv6only; do
+            grep -Fq "$package - " "${manifest[0]}"
+          done
           grep -E '^kmod-bcm6856-pon - 6[.]18[.]' "${manifest[0]}"
           grep -E '^ppp-mod-pppoe - ' "${manifest[0]}"
           cd "$GITHUB_WORKSPACE/dist"
@@ -277,3 +326,32 @@ jobs:
           jq -e --arg base "$BUILD19_BASE" '.git_commit == $base' profiles.json >/dev/null
           sha256sum -c SHA256SUMS
           cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+
+  arm64-cores:
+    if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/tewa/1108v-single-split'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          sparse-checkout: scripts/tewa1108v/cores
+          persist-credentials: false
+      - name: Verify installer and build pinned standalone bundle
+        working-directory: scripts/tewa1108v/cores
+        run: |
+          set -euo pipefail
+          python3 -B test_cores.py -v
+          mkdir "$GITHUB_WORKSPACE/standalone"
+          python3 -B build.py --output "$RUNNER_TEMP/bundle" --archive "$GITHUB_WORKSPACE/standalone/tewa-cores-linux-arm64.tar.gz"
+          mkdir "$RUNNER_TEMP/stage"
+          dash install.sh --bundle "$RUNNER_TEMP/bundle" --core all --verify --stage "$RUNNER_TEMP/stage"
+          cp install.sh lock.json README.md "$GITHUB_WORKSPACE/standalone/"
+          cd "$GITHUB_WORKSPACE/standalone"
+          sha256sum * > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tewa-cores-arm64-${{ github.run_number }}-${{ github.run_attempt }}
+          path: standalone/
+          if-no-files-found: error
+          retention-days: 14
