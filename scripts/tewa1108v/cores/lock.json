@@ -1,0 +1,105 @@
+{
+  "cores": {
+    "adg": {
+      "archive_type": "tar.gz",
+      "asset": "AdGuardHome_linux_arm64.tar.gz",
+      "asset_sha256": "87ccc0d235f4d6b1746ca173d4df9e6badda0a03ff91c499c4bf6d2df78cee45",
+      "asset_size": 11733598,
+      "asset_url": "https://github.com/AdguardTeam/AdGuardHome/releases/download/v1.0.3/AdGuardHome_linux_arm64.tar.gz",
+      "binary": "AdGuardHome",
+      "binary_sha256": "4c1dc3218e64f3a7436d17d15645f6617198a03cd911ccb6bdcaf43765afa001",
+      "binary_size": 33685664,
+      "commit": "7c3f460f922741e5482748d1cfa09d2bee9623f1",
+      "component": "adg",
+      "license": {
+        "archive_license_member": "AdGuardHome/LICENSE.txt",
+        "bundle_path": "licenses/AdGuardHome.LICENSE",
+        "repo_file": "LICENSE.txt",
+        "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+        "size": 35149,
+        "source_url": "https://raw.githubusercontent.com/AdguardTeam/AdGuardHome/7c3f460f922741e5482748d1cfa09d2bee9623f1/LICENSE.txt",
+        "spdx": "GPL-3.0-only",
+        "vendored_file": "licenses/AdGuardHome.LICENSE"
+      },
+      "member": "AdGuardHome/AdGuardHome",
+      "process": "AdGuardHome",
+      "release_api": "https://api.github.com/repos/AdguardTeam/AdGuardHome/releases/tags/v1.0.3",
+      "repo": "AdguardTeam/AdGuardHome",
+      "source_archive_url": "https://github.com/AdguardTeam/AdGuardHome/archive/7c3f460f922741e5482748d1cfa09d2bee9623f1.tar.gz",
+      "source_url": "https://github.com/AdguardTeam/AdGuardHome/tree/7c3f460f922741e5482748d1cfa09d2bee9623f1",
+      "tag": "v1.0.3",
+      "tag_object_sha": "9da8da8343c1a2bb9ec8a8c1420a58a5b10bc204",
+      "version_arg": "--version"
+    },
+    "mihomo": {
+      "archive_type": "gz",
+      "asset": "mihomo-linux-arm64-v1.19.36.gz",
+      "asset_sha256": "8ded8c0519e8c10cecdc0e41f1317e798c47947f7337c91a562600ab3ce60925",
+      "asset_size": 22864950,
+      "asset_url": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.36/mihomo-linux-arm64-v1.19.36.gz",
+      "binary": "mihomo",
+      "binary_sha256": "12cbf5bb870769a50ca876c75220569ccb415e2aac1c2a0c23c289a1a5c778f5",
+      "binary_size": 63111294,
+      "commit": "d3dadabf36a8bc9b957f3b023e2b41d47cc17cd0",
+      "component": "mihomo",
+      "license": {
+        "bundle_path": "licenses/mihomo.LICENSE",
+        "repo_file": "LICENSE",
+        "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+        "size": 35149,
+        "source_url": "https://raw.githubusercontent.com/MetaCubeX/mihomo/d3dadabf36a8bc9b957f3b023e2b41d47cc17cd0/LICENSE",
+        "spdx": "GPL-3.0-only",
+        "vendored_file": "licenses/mihomo.LICENSE"
+      },
+      "member": "mihomo",
+      "process": "mihomo",
+      "release_api": "https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/v1.19.36",
+      "repo": "MetaCubeX/mihomo",
+      "source_archive_url": "https://github.com/MetaCubeX/mihomo/archive/d3dadabf36a8bc9b957f3b023e2b41d47cc17cd0.tar.gz",
+      "source_url": "https://github.com/MetaCubeX/mihomo/tree/d3dadabf36a8bc9b957f3b023e2b41d47cc17cd0",
+      "tag": "v1.19.36",
+      "version_arg": "-v"
+    },
+    "mosdns": {
+      "archive_type": "zip",
+      "asset": "mosdns-linux-arm64.zip",
+      "asset_sha256": "82d80a1a21606fca0bc6b65ac6f90d30cff6bb4a19a6ab6a246cf247dbb78bc0",
+      "asset_size": 6591859,
+      "asset_url": "https://github.com/IrineSistiana/mosdns/releases/download/v5.3.4/mosdns-linux-arm64.zip",
+      "binary": "mosdns",
+      "binary_sha256": "5e651992dbec784df43e0e483428319b0f2892f5fadfd4e39a1462a5d62cb495",
+      "binary_size": 17891512,
+      "commit": "b7323188bab1ea742538aeccb31b692bc4967d1b",
+      "component": "mosdns",
+      "license": {
+        "archive_license_member": "LICENSE",
+        "bundle_path": "licenses/mosdns.LICENSE",
+        "repo_file": "LICENSE",
+        "sha256": "605e9047a563c5c8396ffb18232aa4304ec56586aee537c45064c6fb425e44ad",
+        "size": 35129,
+        "source_url": "https://raw.githubusercontent.com/IrineSistiana/mosdns/b7323188bab1ea742538aeccb31b692bc4967d1b/LICENSE",
+        "spdx": "GPL-3.0-only",
+        "vendored_file": "licenses/mosdns.LICENSE"
+      },
+      "member": "mosdns",
+      "process": "mosdns",
+      "release_api": "https://api.github.com/repos/IrineSistiana/mosdns/releases/tags/v5.3.4",
+      "repo": "IrineSistiana/mosdns",
+      "source_archive_url": "https://github.com/IrineSistiana/mosdns/archive/b7323188bab1ea742538aeccb31b692bc4967d1b.tar.gz",
+      "source_url": "https://github.com/IrineSistiana/mosdns/tree/b7323188bab1ea742538aeccb31b692bc4967d1b",
+      "tag": "v5.3.4",
+      "version_arg": "version"
+    }
+  },
+  "elf": {
+    "class": 64,
+    "endian": "little",
+    "machine": 183
+  },
+  "platform": "linux-arm64",
+  "provenance": {
+    "note": "Exact tags, asset SHA-256 from GitHub release asset digest metadata, commit SHAs verified; production build never queries latest.",
+    "resolved_via": "https://api.github.com/repos/{repo}/releases?per_page=10 (public HTTPS, draft=false, prerelease=false)"
+  },
+  "schema_version": 1
+}
