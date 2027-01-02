@@ -1,0 +1,42 @@
+{
+	"admin/services/tewa-acl": {
+		"title": "1108V 分流中心",
+		"order": 60,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-tewa-acl"
+			],
+			"uci": {
+				"tewa_acl": true,
+				"tewa_center": true
+			}
+		}
+	},
+	"admin/services/tewa-acl/overview": {
+		"title": "运行与维护",
+		"order": 1,
+		"action": {
+			"type": "view",
+			"path": "tewa-center"
+		}
+	},
+	"admin/services/tewa-acl/access": {
+		"title": "分流范围",
+		"order": 2,
+		"action": {
+			"type": "view",
+			"path": "tewa-acl"
+		}
+	},
+	"admin/services/tewa-acl/settings": {
+		"title": "接管与更新设置",
+		"order": 3,
+		"action": {
+			"type": "view",
+			"path": "tewa-settings"
+		}
+	}
+}

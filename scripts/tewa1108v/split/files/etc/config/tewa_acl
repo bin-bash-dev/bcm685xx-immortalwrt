@@ -1,0 +1,5 @@
+config scope 'main'
+	option src_mode 'all'
+	option dst_mode 'all'
+	option tcp_mode 'all'
+	option udp_mode 'all'

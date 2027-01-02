@@ -1,0 +1,67 @@
+log: { level: warn }
+plugins:
+  - tag: domestic
+    type: domain_set
+    args: { files: ["./rules/current/direct.txt"] }
+  - tag: foreign
+    type: domain_set
+    args: { files: ["./rules/current/proxy.txt"] }
+  - tag: ecs_cn
+    type: ecs_handler
+    args: { forward: false, send: false, preset: "ECS_PRESET", mask4: 24 }
+  - { tag: cache_d, type: cache, args: { size: 1024, lazy_cache_ttl: 0 } }
+  - { tag: cache_p, type: cache, args: { size: 1024, lazy_cache_ttl: 0 } }
+  - { tag: cache_u, type: cache, args: { size: 1024, lazy_cache_ttl: 0 } }
+  - tag: local_doh
+    type: forward
+    args:
+      upstreams:
+        - addr: https://dns.alidns.com/dns-query
+          dial_addr: "223.5.5.5:443"
+  - tag: remote_doh
+    type: forward
+    args:
+      upstreams:
+        - addr: https://dns.google/dns-query
+          dial_addr: "8.8.8.8:443"
+          socks5: "127.0.0.1:17891"
+  - tag: use_direct
+    type: sequence
+    args:
+      - exec: $cache_d
+      - matches: "!has_resp"
+        exec: $local_doh
+      - matches: has_resp
+        exec: nftset inet,tewa_split,direct4,ipv4_addr,32 inet,tewa_split,direct6,ipv6_addr,128
+      - exec: accept
+  - tag: use_proxy
+    type: sequence
+    args:
+      - exec: $cache_p
+      - matches: "!has_resp"
+        exec: $remote_doh
+      - matches: has_resp
+        exec: nftset inet,tewa_split,proxy4,ipv4_addr,32 inet,tewa_split,proxy6,ipv6_addr,128
+      - exec: accept
+  - tag: unknown
+    type: sequence
+    args:
+      - exec: $cache_u
+      - matches: "!has_resp"
+        exec: $remote_doh
+      - exec: accept
+  - tag: main
+    type: sequence
+    args:
+      - matches: qname lan local home.arpa localhost
+        exec: reject 3
+      - exec: $ecs_cn
+      - matches: qname $foreign
+        exec: goto use_proxy
+      - matches: qname $domestic
+        exec: goto use_direct
+      - exec: goto unknown
+  - type: udp_server
+    args: { entry: main, listen: "127.0.0.1:5335" }
+  - type: tcp_server
+    args: { entry: main, listen: "127.0.0.1:5335" }

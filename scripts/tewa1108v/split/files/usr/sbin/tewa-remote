@@ -1,0 +1,30 @@
+#!/bin/sh
+set -eu
+umask 077
+svc=/etc/init.d/tailscale
+case "${1:-status}" in
+	status)
+		if ! "$svc" running >/dev/null 2>&1; then echo inactive; exit 0; fi
+		tailscale status --json 2>/dev/null | jsonfilter -e '@.BackendState' -e '@.Self.Online' | awk '/^(Running|Starting|Stopped|NeedsLogin|NeedsMachineAuth|NoState|true|false)$/{print; n++} END{exit !n}'
+		;;
+	start)
+		# Login is separate and interactive. Never store an auth key in UCI.
+		[ ! -L /etc/tailscale ] || exit 1
+		mkdir -p /etc/tailscale
+		chmod 700 /etc/tailscale
+		"$svc" running >/dev/null 2>&1 || "$svc" start
+		;;
+	enable)
+		[ -s /etc/tailscale/tailscaled.state ] && [ ! -L /etc/tailscale/tailscaled.state ] || exit 1
+		[ "$(tailscale status --json 2>/dev/null | jsonfilter -e '@.BackendState')" = Running ] || exit 1
+		"$svc" enable
+		uci set tailscale.settings.tewa_boot=1
+		uci commit tailscale
+		;;
+	disable)
+		"$svc" disable
+		uci set tailscale.settings.tewa_boot=0
+		uci commit tailscale
+		;;
+	*) echo "usage: tewa-remote [status|start|enable|disable]" >&2; exit 2 ;;
+esac

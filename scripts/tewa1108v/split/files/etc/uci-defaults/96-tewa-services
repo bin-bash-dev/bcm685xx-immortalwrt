@@ -1,0 +1,26 @@
+#!/bin/sh
+# Only initial setup and upgrade. No traffic capture or account authorization.
+[ "$(board_name)" = tianyi,tewa-1108v ] || exit 0
+umask 077
+case "$(uci -q get system.@system[0].zonename)" in
+	''|UTC|Etc/UTC)
+		uci -q set system.@system[0].zonename='Asia/Shanghai' || exit 1
+		uci -q set system.@system[0].timezone='CST-8' || exit 1
+		;;
+esac
+if ! uci -q get system.@system[0].zram_size_mb >/dev/null; then
+	uci -q set system.@system[0].zram_size_mb='128' || exit 1
+fi
+for core in mihomo mosdns adg; do
+	if [ "$(uci -q get tewa_center.main.boot_$core)" = 1 ]; then
+		/etc/init.d/tewa-"$core" enable || exit 1
+	else
+		/etc/init.d/tewa-"$core" disable || exit 1
+	fi
+done
+if [ "$(uci -q get tailscale.settings.tewa_boot)" = 1 ] && [ -s /etc/tailscale/tailscaled.state ]; then
+	/etc/init.d/tailscale enable || exit 1
+else
+	/etc/init.d/tailscale disable || exit 1
+fi
+exit 0

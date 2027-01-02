@@ -1,0 +1,95 @@
+#!/bin/sh
+. /usr/share/libubox/jshn.sh
+. /usr/share/tewa-center/manager.sh
+. "$LIB/profiles.sh"
+. "$LIB/sources.sh"
+
+answer() {
+	json_init; json_add_int ok "$1"; json_add_string message "$2"; json_dump
+}
+
+sources_status_data() {
+	local lines cur id label tab lurl lid
+	# Read-only status: never locks, creates directories or migrates files.
+	lines="$(sources_list_tsv)"
+	cur="$(src_current_id)"
+	if [ ! -f "$(src_dir)/index" ] && [ -z "$cur" ]; then
+		lurl="$(src_first_line "$BASE/subscription.url")"
+		if [ -n "$lurl" ] && source_valid_url "$lurl"; then
+			lid="$(src_peek_next_id)"
+			if valid_source_id "$lid"; then
+				tab=$(printf '\t')
+				if [ -n "$lines" ]; then lines="$lines
+$lid$tab默认订阅"; else lines="$lid$tab默认订阅"; fi
+				cur="$lid"
+			fi
+		fi
+	fi
+	json_init
+	json_add_array items
+	tab=$(printf '\t')
+	while IFS="$tab" read -r id label || [ -n "$id" ]; do
+		[ -n "$id" ] || continue
+		json_add_object ""
+		json_add_string id "$id"
+		json_add_string label "$label"
+		json_close_object
+	done <<EOF
+$lines
+EOF
+	json_close_array
+	json_add_string current "$cur"
+	json_dump
+}
+
+# Parse fields via jsonfilter stdin so private URLs/passwords never appear in argv (jshn -r).
+src_field_stdin() {
+	jsonfilter -e "@.$1" 2>/dev/null
+}
+
+locked_action() {
+	local op="$1"
+	if ! src_lock; then
+		if [ "${SRC_LOCK_ERR:-}" = no_flock ]; then answer 0 "系统缺少 flock，已拒绝无锁执行更改"
+		else answer 0 "有任务运行中或无法获取锁，请稍后重试"; fi
+		return 0
+	fi
+	if ! sources_migrate_locked; then
+		answer 0 "旧订阅迁移失败，原状态未变"
+		exec 9>&-; SRC_LOCKED=0; return 0
+	fi
+	case "$op" in
+		add) if sources_add_locked "$label" "$value"; then answer 1 "$SRC_MSG"; else answer 0 "$SRC_MSG"; fi ;;
+		rename) if sources_rename_locked "$id" "$label"; then answer 1 "$SRC_MSG"; else answer 0 "$SRC_MSG"; fi ;;
+		remove) if sources_remove_locked "$id"; then answer 1 "$SRC_MSG"; else answer 0 "$SRC_MSG"; fi ;;
+		activate) if sources_activate_locked "$id"; then answer 1 "$SRC_MSG"; else answer 0 "$SRC_MSG"; fi ;;
+		refresh) if sources_refresh_locked "$id"; then answer 1 "$SRC_MSG"; else answer 0 "$SRC_MSG"; fi ;;
+		*) answer 0 "不支持的操作" ;;
+	esac
+	value=; unset value
+	exec 9>&-; SRC_LOCKED=0
+}
+
+case "$1:$2" in
+	list:) echo '{"status":{},"add":{"label":"","value":""},"rename":{"id":"","label":""},"remove":{"id":""},"activate":{"id":""},"refresh":{"id":""}}' ;;
+	call:status) sources_status_data ;;
+	call:add|call:rename|call:remove|call:activate|call:refresh)
+		if ! command -v jsonfilter >/dev/null 2>&1; then answer 0 "系统缺少 jsonfilter，无法解析请求"; exit 0; fi
+		payload="$(cat)"
+		if ! printf '%s' "$payload" | jsonfilter -e '@' >/dev/null 2>&1; then unset payload; exit 1; fi
+		op=${2#call:}
+		case "$op" in
+			add)
+				label="$(printf '%s' "$payload" | src_field_stdin label)" || label=
+				value="$(printf '%s' "$payload" | src_field_stdin value)" || value= ;;
+			rename)
+				id="$(printf '%s' "$payload" | src_field_stdin id)" || id=
+				label="$(printf '%s' "$payload" | src_field_stdin label)" || label= ;;
+			*) id="$(printf '%s' "$payload" | src_field_stdin id)" || id= ;;
+		esac
+		payload=; unset payload
+		locked_action "$op"
+		unset value label id op
+		;;
+	*) exit 1 ;;
+esac

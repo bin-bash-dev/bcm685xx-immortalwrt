@@ -1,0 +1,196 @@
+#!/bin/sh
+. /usr/share/libubox/jshn.sh
+. /usr/share/tewa-center/manager.sh
+. "$LIB/profiles.sh"
+if [ "${TEWA_SOURCES_LOADED:-0}" != 1 ] && [ -f "$LIB/sources.sh" ]; then . "$LIB/sources.sh"; fi
+
+status_data() {
+	local target ext active version arch=0 v x m count=0 auto path_ok
+	json_init
+	case "$(uname -m)" in aarch64|arm64) arch=1 ;; esac
+	json_add_int arm64 "$arch"
+	json_add_string nft_version "$(nft --version 2>/dev/null)"
+	json_add_string arch "$(uname -m)"
+	json_add_string kernel "$(uname -r)"
+	json_add_string free "$(free_kb /usr/libexec)"
+	json_add_string memory "$(awk '$1=="MemAvailable:"{print $2}' /proc/meminfo)"
+	json_add_string hardware "$(first_line "$SYS/bcm6856_xrdp/fastpath_stats")"
+	json_add_string natc "$(first_line "$SYS/bcm6856_rnr/natc_status")"
+	json_add_string attached "$(first_line "$RUN/attached")"
+	json_add_string task "$(first_line "$RUN/task")"
+	json_add_string message "$(first_line "$RUN/message")"
+	json_add_string finished "$(first_line "$RUN/finished")"
+	json_add_string result "$(first_line "$RUN/result")"
+	json_add_string sync "$(first_line "$RUN/sync.time")"
+	json_add_string filters "$(first_line "$RUN/adg.time")"
+	json_add_string adg_port "$(opt adg_port 3000)"
+	json_add_string lan_ip "$(ubus call network.interface.lan status 2>/dev/null | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)"
+	json_add_string rules "$(first_line "$RDIR/current/created")"
+	json_add_string previous "$(first_line "$RDIR/previous/created")"
+	for x in direct.txt proxy.txt cn4 cn6; do json_add_string "${x%.txt}" "$(first_line "$RDIR/current/$x.count")"; done
+	for x in nft curl jsonfilter sha256sum gzip tar sort flock hexdump ip; do
+		if command -v "$x" >/dev/null; then v=1; else v=0; fi; json_add_int "$x" "$v"
+	done
+	for m in nft_tproxy nft_socket; do
+		if available_module "$m"; then v=1; else v=0; fi; json_add_int "$m" "$v"
+	done
+	for x in acl_entry tc_lan; do
+		if nft list chain inet tewa_split "$x" >/dev/null 2>&1; then v=1; else v=0; fi; json_add_int "$x" "$v"
+	done
+	if nft -t list set inet tewa_split cn4 >/dev/null 2>&1 && nft -t list set inet tewa_split cn6 >/dev/null 2>&1; then v=1; else v=0; fi
+	json_add_int loaded "$v"
+	for x in subscription.url nodes.yaml adg.netrc mihomo.yaml mosdns.yaml adg/AdGuardHome.yaml; do
+		if [ -s "$BASE/$x" ]; then v=1; else v=0; fi
+		x=${x##*/}; json_add_int "has_${x%.*}" "$v"
+	done
+	if [ -f "$RUN/lock" ] && command -v flock >/dev/null && ! flock -n "$RUN/lock" true; then v=1; else v=0; fi
+	json_add_int busy "$v"
+	if [ "$(opt auto_rules 0)" = 1 ]; then v=1; else v=0; fi
+	json_add_int auto "$v"
+	json_add_string interval "$(opt interval 24)"
+	json_add_string ecs "$(opt ecs_ip)"
+	if [ -f "$BASE/profile.stale" ]; then v=1; else v=0; fi
+	json_add_int profile_stale "$v"
+	for target in mosdns adg mihomo; do
+		component "$target"
+		json_add_object "$target"
+		ext="$(command -v "$process" 2>/dev/null)" || ext=
+		if [ -x "$bin" ]; then v=1; else v=0; fi; json_add_int installed "$v"
+		if [ -x "$bin.old" ]; then v=1; else v=0; fi; json_add_int backup "$v"
+		if owned; then active=1; elif pidof "$process" >/dev/null 2>&1; then active=2; else active=0; fi
+		json_add_int active "$active"
+		json_add_string external "$ext"
+		json_add_string version "$(first_line "$bin.tag")"
+		json_add_string latest "$(first_line "$RUN/$target.latest")"
+		if "$driver" enabled >/dev/null 2>&1; then v=1; else v=0; fi; json_add_int enabled "$v"
+		json_close_object
+	done
+	path_ok=0
+	if [ -f "$LIB/management.sh" ]; then
+		. "$LIB/management.sh"
+		if command -v path_status >/dev/null 2>&1; then path_status; path_ok=1; fi
+	fi
+	if [ "$path_ok" != 1 ]; then
+		auto=0; [ "$(opt auto_takeover 0)" = 1 ] && auto=1
+		json_add_int auto_takeover "$auto"
+		json_add_int armed 0
+		json_add_string path_state "legacy"
+		json_add_int dns_hits 0
+		json_add_int proxy_hits 0
+		json_add_string path_reason ""
+	fi
+	json_dump
+}
+
+answer() {
+	json_init; json_add_int ok "$1"; json_add_string message "$2"; json_dump
+}
+
+rpc_field_stdin() {
+	jsonfilter -e "@.$1" 2>/dev/null
+}
+
+store_secret() {
+	# Raw secrets are parsed via jsonfilter stdin and never passed as argv.
+	local kind="$1" dest replacing=0
+	if [ -f "$RUN/attached" ]; then answer 0 "先撤销接管再更改凭据"; return 0; fi
+	if ! command -v flock >/dev/null 2>&1; then answer 0 "系统缺少 flock，已拒绝无锁写入"; return 0; fi
+	if ! mkdir -p "$BASE" "$RUN" 2>/dev/null; then answer 0 "私有目录创建失败"; return 0; fi
+	if [ -L "$RUN/lock" ] || ! ( : >> "$RUN/lock" ) 2>/dev/null; then answer 0 "无法打开锁文件，已拒绝写入"; return 0; fi
+	exec 9>"$RUN/lock"
+	if ! flock -n 9; then exec 9>&-; answer 0 "有任务运行中"; return 0; fi
+	SRC_LOCKED=1
+	if [ -f "$RUN/attached" ] || { command -v src_attached >/dev/null 2>&1 && src_attached; }; then
+		exec 9>&-; SRC_LOCKED=0; answer 0 "先撤销接管再更改凭据"; return 0
+	fi
+	case "$kind" in
+		subscription)
+			if ! valid_url "$value"; then exec 9>&-; SRC_LOCKED=0; answer 0 "请提供可信的 HTTPS 节点订阅"; return 0; fi
+			dest="$BASE/subscription.url"
+			if [ -s "$dest" ] || [ -s "$BASE/mihomo.yaml" ]; then replacing=1; fi
+			# Mark stale before publishing a replacement URL; fail closed on error.
+			if [ "$replacing" = 1 ]; then
+				if ! printf '%s\n' 1 > "$BASE/profile.stale.new" || ! chmod 600 "$BASE/profile.stale.new" || ! mv -f "$BASE/profile.stale.new" "$BASE/profile.stale"; then
+					rm -f "$BASE/profile.stale.new"; exec 9>&-; SRC_LOCKED=0
+					answer 0 "标记配置待更新失败，订阅未更改"; return 0
+				fi
+			fi ;;
+		adg)
+			case "$value" in ''|*[[:space:][:cntrl:]]*|*\\*|*\"*) exec 9>&-; SRC_LOCKED=0; answer 0 "凭据含空格或特殊字符，请使用本地 netrc"; return 0 ;; esac
+			case "$login" in ''|*[!a-zA-Z0-9_.@-]*) exec 9>&-; SRC_LOCKED=0; answer 0 "ADG 用户名格式不支持"; return 0 ;; esac
+			dest="$BASE/adg.netrc"
+			value="machine 127.0.0.1 login $login password $value" ;;
+		*) exec 9>&-; SRC_LOCKED=0; answer 0 "不支持的凭据类型"; return 0 ;;
+	esac
+	if ! printf '%s\n' "$value" > "$dest.new" || ! chmod 600 "$dest.new" || ! mv -f "$dest.new" "$dest"; then
+		rm -f "$dest.new"; exec 9>&-; SRC_LOCKED=0; answer 0 "保存失败"; return 0
+	fi
+	if [ "$kind" = subscription ] && command -v sources_legacy_saved_locked >/dev/null 2>&1; then
+		if ! sources_legacy_saved_locked "$value" "$replacing"; then
+			exec 9>&-; SRC_LOCKED=0
+			answer 0 "订阅已保存并已标记待更新，但来源状态同步失败，请重新切换来源"; return 0
+		fi
+	fi
+	value=; unset value
+	exec 9>&-; SRC_LOCKED=0
+	answer 1 "已保存在路由器私有目录。更换订阅后需重新生成配置。"
+}
+
+node_action() {
+	local response nodes current name
+	component mihomo
+	if ! owned || [ ! -s "$BASE/controller.header" ]; then answer 0 "Mihomo 未托管或未运行"; return; fi
+	set -- -q --noproxy '*' --max-time 4 -fsS -H "@$BASE/controller.header" http://127.0.0.1:19090/proxies/Gateway
+	if [ "$change_node" = 1 ]; then
+		[ -n "$node" ] && [ "${#node}" -le 384 ] || { answer 0 "节点名称无效"; return; }
+		json_init; json_add_string name "$node"
+		if json_dump | curl "$@" -H 'Content-Type: application/json' -X PUT --data-binary @- -o /dev/null 2>/dev/null; then
+			answer 1 "已切换 Gateway，只影响新连接"
+		else answer 0 "节点切换失败"; fi
+	else
+		response="$(curl "$@" --max-filesize 65536 2>/dev/null)" || { answer 0 "节点列表读取失败"; return; }
+		current="$(jsonfilter -s "$response" -e '@.now')" || return 1
+		nodes="$(jsonfilter -s "$response" -e '@.all[*]')" || return 1
+		json_init; json_add_string now "$current"; json_add_array all
+		while IFS= read -r name; do
+			[ -z "$name" ] || json_add_string "" "$name"
+		done <<EOF
+$nodes
+EOF
+		json_close_array; json_dump
+	fi
+}
+
+
+case "$1:$2" in
+	list:) echo '{"status":{},"nodes":{},"switch":{"node":""},"run":{"target":"","action":""},"save":{"kind":"","login":"","value":""}}' ;;
+	call:status) status_data ;;
+	call:nodes) change_node=0; node_action ;;
+	call:run|call:save|call:switch)
+		if ! command -v jsonfilter >/dev/null 2>&1; then answer 0 "系统缺少 jsonfilter，无法解析请求"; exit 0; fi
+		payload="$(cat)"
+		if ! printf '%s' "$payload" | jsonfilter -e '@' >/dev/null 2>&1; then unset payload; exit 1; fi
+		if [ "$2" = switch ]; then
+			node="$(printf '%s' "$payload" | rpc_field_stdin node)" || node=
+			payload=; unset payload
+			change_node=1; node_action
+		elif [ "$2" = save ]; then
+			kind="$(printf '%s' "$payload" | rpc_field_stdin kind)" || kind=
+			login="$(printf '%s' "$payload" | rpc_field_stdin login)" || login=
+			value="$(printf '%s' "$payload" | rpc_field_stdin value)" || value=
+			payload=; unset payload
+			store_secret "$kind"
+			unset value login kind
+		else
+			target="$(printf '%s' "$payload" | rpc_field_stdin target)" || target=
+			action="$(printf '%s' "$payload" | rpc_field_stdin action)" || action=
+			payload=; unset payload
+			"$WORKER" queue "$target" "$action" >/dev/null 2>&1
+			case $? in
+				0) answer 1 "已提交任务" ;;
+				3) answer 0 "已有任务运行，未重复执行" ;;
+				*) answer 0 "不支持的操作或环境异常" ;;
+			esac
+		fi ;;
+	*) exit 1 ;;
+esac

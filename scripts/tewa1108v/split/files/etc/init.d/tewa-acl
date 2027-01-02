@@ -1,0 +1,197 @@
+#!/bin/sh /etc/rc.common
+
+START=21
+USE_PROCD=1
+
+extra_command print "Print the nftables batch without applying it"
+extra_command check "Check the batch without changing nftables"
+
+fail_acl() {
+	echo "tewa-acl: $*" >&2
+	return 1
+}
+
+valid_port() {
+	case "$1" in
+		''|0*|*[!0-9]*|??????*) return 1 ;;
+	esac
+	[ "$1" -le 65535 ]
+}
+
+emit_set() {
+	local name="acl_$1" type="$2" members="$3" match="$4" mode="$5" op
+	echo "add set inet tewa_split $name { type $type; flags interval; auto-merge; }"
+	echo "flush set inet tewa_split $name"
+	[ -n "$members" ] || return 0
+	echo "add element inet tewa_split $name { $members }"
+	case "$mode" in
+		whitelist) op="!=" ;;
+		blacklist) op="==" ;;
+	esac
+	echo "add rule inet tewa_split acl_entry $match $op @$name counter return"
+}
+
+# The nft check validates the full address. Never pass arbitrary UCI tokens to it.
+parse_address() {
+	local item="$1" width
+	case "$item" in
+		*[!0-9a-fA-F:./]*|*/*/*) return 1 ;;
+		*:*) family=ip6; width=128 ;;
+		*[!0-9./]*) return 1 ;;
+		*.*.*.*) family=ip; width=32 ;;
+		*) return 1 ;;
+	esac
+	local prefix="${item#*/}"
+	[ "$prefix" != "$item" ] || prefix=$width
+	case "$prefix" in
+		''|*[!0-9]*|0?*|????*) return 1 ;;
+	esac
+	[ "$prefix" -le "$width" ] || return 1
+	rank=$((width - prefix))
+}
+
+emit_ip_filter() {
+	local key="$1" field="$2" mode entries item family rank v4= v6=
+	config_get mode main "${key}_mode" all
+	case "$mode" in
+		all) entries= ;;
+		whitelist|blacklist) config_get entries main "$key" ;;
+		*) fail_acl "invalid $key mode"; return 1 ;;
+	esac
+	for item in $entries; do
+		parse_address "$item" || { fail_acl "invalid $key address"; return 1; }
+		case "$family" in
+			ip) v4="${v4:+$v4, }$item" ;;
+			ip6) v6="${v6:+$v6, }$item" ;;
+		esac
+	done
+	if [ "$mode" != all ] && [ -z "$v4$v6" ]; then
+		fail_acl "empty $key list"; return 1
+	fi
+	emit_set "${key}4" ipv4_addr "$v4" "ip $field" "$mode"
+	emit_set "${key}6" ipv6_addr "$v6" "ip6 $field" "$mode"
+	# A whitelist covering one family must not select the other family.
+	if [ "$mode" = whitelist ]; then
+		[ -n "$v4" ] || echo "add rule inet tewa_split acl_entry meta nfproto ipv4 counter return"
+		[ -n "$v6" ] || echo "add rule inet tewa_split acl_entry meta nfproto ipv6 counter return"
+	fi
+}
+
+emit_ports() {
+	local section="$1" key="$2" source="$3" default_mode=all
+	local mode entries item lo hi ports= op rule="add rule inet tewa_split acl_entry"
+	[ -z "$source" ] || default_mode=inherit
+	config_get mode "$section" "${key}_mode" "$default_mode"
+	case "$mode" in
+		inherit) [ -n "$source" ] || { fail_acl "cannot inherit global $key"; return 1; }; return 0 ;;
+		all|bypass) ;;
+		whitelist|blacklist)
+			config_get entries "$section" "$key"
+			for item in $entries; do
+				lo=${item%%-*}
+				hi=${item#*-}
+				if ! valid_port "$lo" || ! valid_port "$hi" || [ "$lo" -gt "$hi" ]; then
+					fail_acl "$section: invalid $key port or range"; return 1
+				fi
+				[ "$lo" != "$hi" ] || item=$lo
+				ports="${ports:+$ports, }$item"
+			done
+			[ -n "$ports" ] || { fail_acl "$section: empty $key list"; return 1; } ;;
+		*) fail_acl "$section: invalid $key mode"; return 1 ;;
+	esac
+
+	if [ -z "$source" ]; then
+		emit_set "$key" inet_service "$ports" "$key dport" "$mode"
+		[ "$mode" != bypass ] || echo "$rule meta l4proto $key counter return"
+		return 0
+	fi
+
+	# Each explicit protocol choice must terminate, including a whitelist miss.
+	if [ "$mode" = bypass ]; then
+		echo "$rule $source meta l4proto $key counter return"
+		return 0
+	fi
+	if [ -n "$ports" ]; then
+		[ "$mode" = whitelist ] && op="!=" || op="=="
+		echo "$rule $source $key dport $op { $ports } counter return"
+	fi
+	echo "$rule $source meta l4proto $key counter goto split_policy"
+}
+
+# Called in a subshell. config_foreach may ignore a failed callback, so abort
+# the whole collection on bad input instead of applying a partial policy.
+queue_profile() {
+	local id="$1" enabled sources addr family rank
+	config_get enabled "$id" enabled 1
+	case "$enabled" in
+		0) return 0 ;;
+		1) ;;
+		*) fail_acl "$id: invalid enabled flag"; exit 1 ;;
+	esac
+	config_get sources "$id" src
+	profile_order=$((profile_order + 1))
+	local found=0
+	for addr in $sources; do
+		parse_address "$addr" || { fail_acl "$id: invalid source"; exit 1; }
+		printf '%03d %09d %s %s saddr %s\n' "$rank" "$profile_order" "$id" "$family" "$addr"
+		found=1
+	done
+	[ "$found" = 1 ] || { fail_acl "$id: missing source"; exit 1; }
+}
+
+emit_profiles() {
+	local profile_order=0 rows rank order id source
+	rows="$(config_foreach queue_profile profile)" || return 1
+	[ -n "$rows" ] || return 0
+	# Fewest host bits first, then UCI order. Sort addresses, not entire profiles.
+	rows="$(printf '%s\n' "$rows" | LC_ALL=C sort)" || return 1
+	while read -r rank order id source; do
+		emit_ports "$id" tcp "$source" || return 1
+		emit_ports "$id" udp "$source" || return 1
+	done <<EOF
+$rows
+EOF
+}
+
+render_acl() (
+	set -f
+	local section_type
+	config_load tewa_acl || exit 1
+	config_get section_type main TYPE
+	[ "$section_type" = scope ] || { fail_acl "missing main section"; exit 1; }
+	echo "add table inet tewa_split"
+	echo "add chain inet tewa_split split_policy"
+	echo "add chain inet tewa_split acl_entry"
+	echo "flush chain inet tewa_split acl_entry"
+	echo "add rule inet tewa_split acl_entry meta l4proto != { tcp, udp } counter return"
+	echo "add rule inet tewa_split acl_entry meta l4proto { tcp, udp } th dport 53 counter return"
+	emit_ip_filter src saddr || exit 1
+	emit_ip_filter dst daddr || exit 1
+	emit_profiles || exit 1
+	emit_ports main tcp "" || exit 1
+	emit_ports main udp "" || exit 1
+	echo "add rule inet tewa_split acl_entry counter goto split_policy"
+)
+
+run_acl() {
+	local batch
+	batch="$(render_acl)" || return 1
+	if [ "$1" = print ]; then
+		printf '%s\n' "$batch"
+		return
+	fi
+	printf '%s\n' "$batch" | nft -c -f - || return 1
+	[ "$1" = check ] || printf '%s\n' "$batch" | nft -f -
+}
+
+print() { run_acl print; }
+check() { run_acl check; }
+start_service() { run_acl apply; }
+
+reload_service() {
+	start_service
+}
+
+service_triggers() {
+	procd_add_reload_trigger tewa_acl
+}

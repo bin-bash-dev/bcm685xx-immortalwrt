@@ -1,0 +1,35 @@
+mode: rule
+ipv6: true
+log-level: warning
+allow-lan: true
+listeners:
+  - { name: remote-dns, type: socks, listen: 127.0.0.1, port: 17891, udp: false, proxy: Gateway }
+  - { name: lan-in, type: tproxy, listen: "::", port: 17893, udp: true }
+sniffer:
+  enable: true
+  parse-pure-ip: true
+  override-destination: false
+  sniff:
+    HTTP: { ports: [80, 8080-8880] }
+    TLS: { ports: [443, 8443] }
+    QUIC: { ports: [443, 8443] }
+dns:
+  enable: true
+  enhanced-mode: redir-host
+  ipv6: true
+  nameserver: ["https://223.5.5.5/dns-query"]
+  proxy-server-nameserver: ["https://223.5.5.5/dns-query"]
+proxy-groups:
+  - { name: Gateway, type: select, use: [Nodes], empty-fallback: REJECT }
+rule-providers:
+  foreign: { type: file, behavior: domain, format: text, path: ./rules/current/proxy.list }
+  domestic: { type: file, behavior: domain, format: text, path: ./rules/current/direct.list }
+rules:
+  - RULE-SET,foreign,Gateway
+  - RULE-SET,foreign,REJECT
+  - RULE-SET,domestic,DIRECT
+  - MATCH,Gateway
+  - MATCH,REJECT
+proxy-providers:
+  Nodes:
+    path: ./nodes.yaml

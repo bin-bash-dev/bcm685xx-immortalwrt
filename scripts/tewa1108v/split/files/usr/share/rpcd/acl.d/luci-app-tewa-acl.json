@@ -1,0 +1,40 @@
+{
+	"luci-app-tewa-acl": {
+		"description": "管理 1108V 代理控制中心",
+		"read": {
+			"uci": [
+				"tewa_acl",
+				"tewa_center"
+			],
+			"ubus": {
+				"tewa.center": [
+					"status",
+					"nodes"
+				],
+				"tewa.sources": [
+					"status"
+				]
+			}
+		},
+		"write": {
+			"uci": [
+				"tewa_acl",
+				"tewa_center"
+			],
+			"ubus": {
+				"tewa.center": [
+					"run",
+					"save",
+					"switch"
+				],
+				"tewa.sources": [
+					"add",
+					"rename",
+					"remove",
+					"activate",
+					"refresh"
+				]
+			}
+		}
+	}
+}

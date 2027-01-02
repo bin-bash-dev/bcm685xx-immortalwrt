@@ -1,0 +1,10 @@
+/etc/tewa-center/adg.netrc
+/etc/tewa-center/adg/AdGuardHome.yaml
+/etc/tewa-center/controller.header
+/etc/tewa-center/mihomo.yaml
+/etc/tewa-center/mosdns.yaml
+/etc/tewa-center/nodes.yaml
+/etc/tewa-center/profile.stale
+/etc/tewa-center/restore.armed
+/etc/tewa-center/sources/
+/etc/tewa-center/subscription.url

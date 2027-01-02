@@ -1,0 +1,126 @@
+#!/bin/sh
+. /usr/share/tewa-center/manager.sh
+. "$LIB/profiles.sh"
+. "$LIB/rules.sh"
+. "$LIB/gateway.sh"
+[ -f "$LIB/management.sh" ] && . "$LIB/management.sh"
+
+valid_task() {
+	case "$1" in
+		mosdns|adg|mihomo) case "$2" in install|rollback|start|stop|restart|enable|disable) return 0 ;; esac ;;
+		system) case "$2" in versions|generate|rules|previous|filters|nodes|check|apply|takeover|release|start|stop|scheduled|restore|health|detach) return 0 ;; esac ;;
+	esac
+	return 1
+}
+
+perform() {
+	local c
+	if [ "$1" != system ]; then
+		case "$2" in
+			install|rollback) replace_binary "$1" "$2" ;;
+			*) service_action "$2" "$1" ;;
+		esac
+		return
+	fi
+	case "$2" in
+		versions) check_releases ;;
+		generate) make_profiles ;;
+		start) service_startup start ;;
+		stop) service_shutdown ;;
+		rules) sync_rules ;;
+		previous) publish_rules "$RDIR/previous" ;;
+		filters) adg_refresh ;;
+		nodes) update_nodes ;;
+		check) gateway_check && note "ACL、路由冲突和 nft 预检通过，未接管流量。" ;;
+		apply|restore)
+			"$INIT/tewa-acl" reload || return 1
+			if [ "$2" != restore ] || [ -f "$RDIR/current/created" ]; then load_sets "$RDIR/current" || return 1; fi
+			note "已加载可用的本地规则和 ACL。" ;;
+		takeover) gateway_up ;;
+		release) gateway_down ;;
+		detach) gateway_stop_capture ;;
+		health) gateway_guard_tick ;;
+		scheduled)
+			sync_rules || return 1
+			if [ "$(opt refresh_adg 0)" = 1 ]; then adg_refresh || return 1; fi ;;
+	esac
+}
+
+finish_task() {
+	local status="$1"
+	rm -f "$RUN/download" "$RUN/core.bin" "$RUN/release.json" "$RUN/adg.json" "$RUN/cn4" "$RUN/cn6" "$RUN/cn4.count" "$RUN/cn6.count" "$RUN/sets.nft" "$RUN/attach.nft" "$RUN/detach.nft"
+	if [ "$status" != 0 ]; then
+		if [ "$task" = install ] && [ -n "$bin" ]; then rm -f "$bin.new" "$bin.tag.new"; fi
+		note "失败 · $(first_line "$RUN/message")"
+	fi
+	printf '%s\n' "$status" > "$RUN/result"
+	date +%s > "$RUN/finished"
+}
+
+run_job() {
+	local task="$2" rc=0
+	perform "$1" "$task" || rc=$?
+	finish_task "$rc"
+	return "$rc"
+}
+
+run_locked() {
+	valid_task "$2" "$3" || return 2
+	if [ "$2" = system ] && [ "$3" = health ]; then
+		[ "$1" = queue ] && return 2
+		local hrc
+		mkdir -p "$RUN" "$BASE" || return 1
+		exec 9>"$RUN/lock" || return 1
+		command -v flock >/dev/null || { exec 9>&-; return 1; }
+		if ! flock -n 9; then exec 9>&-; return 3; fi
+		gateway_guard_tick
+		hrc=$?
+		exec 9>&-
+		return "$hrc"
+	fi
+	if [ "$1" = queue ] && [ "$2" = system ] && [ "$3" = detach ]; then return 2; fi
+	mkdir -p "$RUN" "$BASE" || return 1
+	exec 9>"$RUN/lock" || return 1
+	command -v flock >/dev/null || return 1
+	flock -n 9 || return 3
+	printf '%s/%s\n' "$2" "$3" > "$RUN/task"
+	printf 'running\n' > "$RUN/result"
+	note "正在执行 $2 / $3 …"
+	if [ "$1" = queue ]; then
+		# FD 9 stays open in the worker even after the short rpcd request returns.
+		run_job "$2" "$3" </dev/null >/dev/null 2>&1 &
+	else run_job "$2" "$3"; fi
+}
+
+schedule() {
+	local hours
+	while :; do
+		hours="$(opt interval 24)"
+		number "$hours" 1 168 || hours=24
+		sleep "$((hours * 3600))"
+		[ "$(opt auto_rules 0)" = 1 ] || exit 0
+		"$WORKER" run system scheduled
+	done
+}
+
+# Long-lived procd guard loop. Never holds FD 9 itself; each tick is a short child worker
+# using non-blocking flock (rc 3 = busy -> skip, never treated as a health failure).
+guard() {
+	local interval="${guard_interval:-15}" guard_sleep
+	exec 9>&-
+	trap 'kill "$guard_sleep" 2>/dev/null || :; exit 0' TERM INT
+	while :; do
+		sleep "$interval" &
+		guard_sleep=$!
+		wait "$guard_sleep" 2>/dev/null || :
+		[ -f "$RUN/attached" ] || [ -e "$BASE/restore.armed" ] || [ -f "$RUN/nft.owned" ] || continue
+		"$WORKER" run system health >/dev/null 2>&1 || :
+	done
+}
+
+case "$1" in
+	queue|run) run_locked "$@" ;;
+	schedule) schedule ;;
+	guard) guard ;;
+	*) echo "tewa-center run {mosdns|mihomo|adg|system} ACTION" >&2; exit 2 ;;
+esac

@@ -1,0 +1,8 @@
+config manager 'main'
+	option ecs_ip ''
+	option lan 'br-lan'
+	option adg_port '3000'
+	option auto_rules '0'
+	option interval '24'
+	option refresh_adg '0'
+	option auto_takeover '0'

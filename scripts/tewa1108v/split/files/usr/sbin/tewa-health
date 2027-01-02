@@ -1,0 +1,43 @@
+#!/bin/sh
+# Numeric samples only. Per-boot totals are not packet loss rates.
+set -eu
+snapshot() {
+	local dev dir=/sys/kernel/bcm6856_pon
+	printf "boot="; sha256sum /proc/sys/kernel/random/boot_id | cut -c1-16
+	awk '{print "uptime=" int($1)}' /proc/uptime
+	printf "ppp_uptime="; ubus -t 4 call network.interface.wan status | jsonfilter -e @.uptime || echo 0
+	awk -F= '$1~/^(registered|service_ready|los|tx_fault|rogue_latched|rogue_alarm|rogue_onu|critical_alarm|safety_trips|oam_rx|oam_tx|oam_rx_drops|oam_tx_errors|epon_mpcp_gates|mpcp_dereg_cnt|epon_rx_crc_err|rx_power_mdbm|tx_power_mdbm)$/ && $2~/^-?[0-9]+$/ {print $1"="$2}' "$dir/status" "$dir/optical" "$dir/mac_counters" "$dir/ploam_stats"
+	awk '/^(RX first NOSBPM:|RX clock:)/ { print; next }
+	/^(PM:|PM drop:|progress=|active=|DSPTCHR:)/ {
+		for(i=1;i<=NF;i++) { split($i,p,"="); split(p[2],v,"/");
+			if (p[1]~/^(nosbpm|nosdma|dispcong|inpkt|crc|timeouts|inflight|FLL_AVAIL)$/ && v[1]~/^[0-9]+$/) print p[1]"="v[1]
+		}
+	}' /sys/kernel/debug/xrdp/wan_status /sys/kernel/debug/xrdp/c1_tx
+	awk '/^(gl_bac|ug_status)/ {for(i=1;i<=NF;i++) if ($i~/^(gl_bac|isr|ug_status)=0x[0-9a-fA-F]+$/) print $i}' /sys/kernel/debug/bcm6856_rnr/sbpm_status
+	for dev in rx_packets tx_packets rx_dropped tx_dropped; do
+		if [ -r "/sys/class/net/pppoe-wan/statistics/$dev" ]; then
+			awk -v k="$dev" '{print "ppp_"k"="$1}' "/sys/class/net/pppoe-wan/statistics/$dev"
+		fi
+	done
+}
+case "${1:-sample}" in
+	sample) snapshot ;;
+	compare) awk -F= '
+	$1=="boot" { n++; boot[n]=$2; next }
+	$1~/^[a-z0-9_]+$/ && $2~/^[0-9]+$/ {v[n,$1]=$2}
+	END {
+		if (n!=2 || !boot[1] || boot[1]!=boot[2]) {print "invalid: different boot or missing sample";exit 2}
+		k=split("uptime ppp_uptime inpkt nosbpm nosdma dispcong timeouts oam_rx oam_tx epon_mpcp_gates epon_rx_crc_err crc mpcp_dereg_cnt",keys," ")
+		for(i=1;i<=k;i++) { a=keys[i]; if(!((1,a) in v) || !((2,a) in v) || v[2,a]+0<v[1,a]+0) {print "invalid or reset: " a; exit 2}
+			d[a]=v[2,a]-v[1,a];printf "%s_delta=%.0f\n",a,d[a] }
+		k=split("los tx_fault rogue_alarm rogue_latched rogue_onu critical_alarm safety_trips registered service_ready",keys," ")
+		for(i=1;i<=k;i++)for(j=1;j<=2;j++) {a=keys[i]; if(!((j,a) in v) || v[j,a]!=(a=="registered" || a=="service_ready")) {print "safety or service: " a;exit 3}}
+		if (d["uptime"]<5) {print "interval too short";exit 2}
+		if (d["nosbpm"] && !d["inpkt"]) {print "rx-stall";exit 4}
+		drift=d["uptime"]-d["ppp_uptime"]
+		if (!d["inpkt"] || !d["oam_rx"] || !d["oam_tx"] || drift>2 || drift< -2 || !v[2,"ppp_uptime"] || d["mpcp_dereg_cnt"]) {print "check-continuity";exit 5}
+		if (d["nosbpm"] || d["nosdma"] || d["dispcong"] || d["timeouts"] || d["epon_rx_crc_err"]) {print "check-drops";exit 6}
+		print "window-ok"
+	}' ;;
+	*) echo "usage: tewa-health [sample|compare]" >&2; exit 2 ;;
+esac

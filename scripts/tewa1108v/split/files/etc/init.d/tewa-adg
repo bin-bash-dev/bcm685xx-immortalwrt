@@ -1,0 +1,43 @@
+#!/bin/sh /etc/rc.common
+USE_PROCD=1
+STOP=12
+START=94
+
+# Returns 0 = foreign process running, 2 = our binary already running, 1 = none running.
+foreign_instance() {
+	local p exe found=1
+	for p in $(pidof AdGuardHome 2>/dev/null); do
+		found=0
+		exe="$(readlink "/proc/$p/exe" 2>/dev/null || :)"
+		if [ -n "$exe" ] && [ "$exe" != "$1" ]; then return 0; fi
+	done
+	if [ "$found" = 0 ]; then return 2; fi
+	return 1
+}
+
+start_service() {
+	local bin=/usr/libexec/tewa-cores/AdGuardHome base=/etc/tewa-center
+	local address= port fr
+	[ -x "$bin" ] || return 1
+	mkdir -p "$base/adg" || return 1
+	chmod 700 "$base/adg" 2>/dev/null || :
+	port="$(uci -q get tewa_center.main.adg_port)"
+	case "$port" in ''|*[!0-9]*) port=3000 ;; esac
+	if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ] || [ "$port" = 53 ] || [ "$port" = 6053 ] || [ "$port" = 5335 ] || [ "$port" = 17891 ] || [ "$port" = 17893 ]; then
+		logger -t tewa-adg "Invalid web port; refusing start"; return 1
+	fi
+	if [ ! -s "$base/adg/AdGuardHome.yaml" ]; then
+		address="$(ubus call network.interface.lan status 2>/dev/null | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)"
+		[ -n "$address" ] || return 1
+	fi
+	foreign_instance "$bin"; fr=$?
+	if [ "$fr" = 0 ]; then logger -t tewa-adg "Foreign AdGuardHome instance detected; refusing start"; return 1; fi
+	if [ "$fr" = 2 ]; then return 0; fi
+	procd_open_instance
+	procd_set_param command "$bin" --no-check-update -w "$base/adg" -c "$base/adg/AdGuardHome.yaml"
+	[ -z "$address" ] || procd_append_param command --web-addr "$address:$port"
+	procd_set_param stdout 0
+	procd_set_param stderr 1
+	procd_set_param respawn 3600 5 3
+	procd_close_instance
+}

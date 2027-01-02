@@ -1,0 +1,53 @@
+#!/bin/sh /etc/rc.common
+START=90
+STOP=10
+USE_PROCD=1
+
+auto_takeover_enabled() {
+	[ "$(uci -q get tewa_center.main.auto_takeover)" = 1 ]
+}
+
+register_instances() {
+	local worker=/usr/libexec/tewa-center
+	if [ "$(uci -q get tewa_center.main.auto_rules)" = 1 ]; then
+		procd_open_instance schedule
+		procd_set_param command "$worker" schedule
+		procd_set_param respawn 3600 5 3
+		procd_close_instance
+	fi
+	# Health/fail-open guard never takes over by itself without opt-in and armed marker.
+	procd_open_instance guard
+	procd_set_param command "$worker" guard
+	procd_set_param respawn 3600 5 3
+	procd_close_instance
+}
+
+start_service() {
+	local worker=/usr/libexec/tewa-center
+	"$worker" run system restore || logger -t tewa-center "Local rule restore failed"
+	register_instances
+}
+
+# Reconcile procd instances without restarting service or dropping active takeover.
+reload_service() {
+	local worker=/usr/libexec/tewa-center
+	"$worker" run system restore || logger -t tewa-center "Local rule reload failed"
+	if ! auto_takeover_enabled; then
+		rm -f /etc/tewa-center/restore.armed /var/run/tewa-center/restore.cooldown
+	fi
+	rc_procd register_instances
+}
+
+# Normal stop/shutdown fails open; keep boot restore marker only when opt-in is on.
+stop_service() {
+	if [ -e /var/run/tewa-center/attached ]; then
+		/usr/libexec/tewa-center run system detach || logger -t tewa-center "Gateway detach failed"
+	fi
+	if ! auto_takeover_enabled; then
+		rm -f /etc/tewa-center/restore.armed /var/run/tewa-center/restore.cooldown
+	fi
+}
+
+service_triggers() {
+	procd_add_reload_trigger tewa_center
+}
