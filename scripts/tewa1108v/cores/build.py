@@ -244,8 +244,14 @@ class StrictRedirectHandler(urllib.request.HTTPRedirectHandler):
         parts = urllib.parse.urlsplit(newurl)
         if parts.scheme != "https" or (parts.hostname or "").lower() not in ALLOWED_DOWNLOAD_HOSTS:
             raise BuildError("拒绝非白名单 HTTPS 重定向")
-        if parts.username or parts.password or parts.query or parts.fragment:
-            raise BuildError("重定向地址含凭据、查询或片段")
+        if parts.username is not None or parts.password is not None or parts.fragment or parts.port not in (443, None):
+            raise BuildError("重定向地址含凭据、非标准端口或片段")
+        if parts.query:
+            # GitHub issues a short-lived asset URL; never store or log the query.
+            if (parts.hostname != "release-assets.githubusercontent.com"
+                    or not re.fullmatch(r"/github-production-release-asset/[0-9]+/[0-9a-fA-F-]+", parts.path)
+                    or not {"sig", "se"}.issubset(urllib.parse.parse_qs(parts.query))):
+                raise BuildError("仅接受 GitHub 附件 CDN 的临时签名参数")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 

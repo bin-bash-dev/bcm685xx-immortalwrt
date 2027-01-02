@@ -420,6 +420,19 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(f.read(), s.binaries["mosdns"])
         self.assertFalse(list(self.tree.root.glob(".tewa-cores-staging-*")), "不应残留构建暂存目录")
 
+    def test_release_asset_redirect_only(self):
+        origin = BUILD.urllib.request.Request("https://github.com/org/name/releases/download/v1/a")
+        host = "https://release-assets.githubusercontent.com"
+        path = "/github-production-release-asset/123/1234-fabc"
+        url = host + path + "?sig=example&se=one"
+        follow = BUILD.StrictRedirectHandler().redirect_request
+        self.assertEqual(follow(origin, None, 302, "", {}, url).full_url, url)
+        for bad in (url.replace("https:", "http:"), url.replace(host, "https://github.com"),
+                    url.replace(host, host + ":8080"), url.replace("https://", "https://user@"),
+                    host + "/anything?sig=x&se=y", host + path + "?token=x", url + "#wrong"):
+            with self.subTest(bad=bad), self.assertRaises(BUILD.BuildError):
+                follow(origin, None, 302, "", {}, bad)
+
     def test_03_lock_rejects_latest_http_bad_tag_and_path_escape(self):
         s = FixtureSuite(self.tree, "fx")
         mutations = {

@@ -33,7 +33,7 @@
 
 - 每个组件记录 `source_url`（固定 commit 的 tree 页）与 `source_archive_url`（`https://github.com/<repo>/archive/<commit>.tar.gz`）。
 - 三核心许可证均为 GPL-3.0-only。官方许可证原文随仓库放在 `licenses/` 并在构建时按 `lock.json` 中固定大小与 SHA-256 校验；MosDNS 与 ADG 还额外抽取已验证官方压缩包内自带的 `LICENSE` / `./AdGuardHome/LICENSE.txt` 交叉比对字节完全一致。
-- 所有 URL 均为固定 HTTPS，构建器拒绝 `latest`、查询参数、userinfo、非 HTTPS 或非白名单下载主机重定向。SHA-256 来自同一 GitHub 发布元数据并额外锁定解压后二进制摘要，用于固定版本与防传输/篡改损坏；**同源摘要不是第三方独立签名**，也不替代 GPG 信任根验证（ADG 包内另有 `AdGuardHome.sig`，本工具未强制 GPG 验证）。
+- 清单中的 URL 均为固定 HTTPS，构建器拒绝 `latest`、查询参数、userinfo、非 HTTPS 或非白名单下载主机重定向。仅重定向到 GitHub 官方 release-assets 附件路径时允许临时签名参数，不保存或记录参数。SHA-256 来自同一 GitHub 发布元数据并额外锁定解压后二进制摘要，用于固定版本与防传输/篡改损坏；**同源摘要不是第三方独立签名**，也不替代 GPG 信任根验证（ADG 包内另有 `AdGuardHome.sig`，本工具未强制 GPG 验证）。
 
 ## 3. 构建器接口（Python 标准库，无第三方依赖）
 
